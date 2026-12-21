@@ -108,7 +108,7 @@ public struct Settings: Sendable {
         ("mod-h", "resize shrink"), ("mod-l", "resize grow"), ("mod-equal", "resize reset"),
         ("mod-comma", "main more"), ("mod-period", "main fewer"),
         ("mod-r", "layout rotate"), ("mod-m", "layout mirror"),
-        ("mod-tab", "workspace back"),
+        ("mod-tab", "focus back"), ("mod-shift-tab", "workspace back"),
         ("mod-rightbracket", "workspace next"), ("mod-leftbracket", "workspace prev"),
         ("mod-e", "screen next"), ("mod-w", "screen prev"),
         ("mod-shift-e", "move-to-screen next --follow"), ("mod-shift-w", "move-to-screen prev --follow"),

@@ -14,6 +14,7 @@ public enum Command: Equatable, Sendable {
     case focusMain
     case focusWindow(WindowID)
     case focusSide(Side)
+    case focusBack
     case swapSide(Side)
     case swap(Direction)
     case swapWith(WindowID)
@@ -77,7 +78,7 @@ public struct CommandSpec: Sendable {
 
 public extension Command {
     static let specs: [CommandSpec] = [
-        .init(name: "focus", usage: "focus up|down|left|right|main|<window-id>", summary: "Move focus: up/down through the workspace's window order, left/right to the nearest window on screen (or the next screen), or to any window by id (switching workspace if needed).", acceptsWindow: false),
+        .init(name: "focus", usage: "focus up|down|left|right|back|main|<window-id>", summary: "Move focus: back to the window you were in before (any workspace), up/down through the workspace's window order, left/right to the nearest window on screen (or the next screen), or to any window by id (switching workspace if needed).", acceptsWindow: false),
         .init(name: "swap", usage: "swap up|down|left|right|<window-id>", summary: "Swap the focused (or --window) window with its neighbour in order (up/down), on screen (left/right; moves it to the next screen at the edge), or with another window, even across workspaces.", acceptsWindow: true),
         .init(name: "promote", usage: "promote", summary: "Swap the focused window into the main position.", acceptsWindow: false),
         .init(name: "rotate", usage: "rotate up|down", summary: "Rotate every window in the workspace one position, keeping focus.", acceptsWindow: false),
@@ -164,14 +165,15 @@ public extension Invocation {
         switch name {
         case "none", "nop": try noArgs(); cmd = .none
         case "focus":
-            let a = try one("up|down|left|right|main|<window-id>")
+            let a = try one("up|down|left|right|back|main|<window-id>")
             switch a {
+            case "back", "last", "previous": cmd = .focusBack
             case "left", "right": cmd = .focusSide(Command.Side(rawValue: a)!)
             case "up": cmd = .focus(.up)
             case "down": cmd = .focus(.down)
             case "main": cmd = .focusMain
             default:
-                guard let id = WindowID(a) else { throw CommandError("usage: focus up|down|left|right|main|<window-id>") }
+                guard let id = WindowID(a) else { throw CommandError("usage: focus up|down|left|right|back|main|<window-id>") }
                 cmd = .focusWindow(id)
             }
         case "swap":
@@ -299,6 +301,8 @@ public extension StackSet where C == WindowID {
                 focusClient(w)
             }
             d == .up ? swapUp() : swapDown()
+        case .focusBack:
+            if let p = previouslyFocused { focusClient(p) }
         case .focusSide(let side):
             if let n = neighbor(of: focusedClient, side) { focusClient(n) }
             else if let s = adjacentScreen(side) { focusScreen(s) }

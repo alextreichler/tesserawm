@@ -249,3 +249,20 @@ private func model() -> StackSet<WindowID> {
         #expect(s.plan().place.first { $0.0 == 1 }!.1.w == 700)
     }
 }
+
+@Suite struct FocusBackTests {
+    @Test func togglesBetweenTheLastTwoWindowsAcrossWorkspaces() throws {
+        var s = StackSet<WindowID>(tags: ["1", "2"], layouts: { LayoutStack([Columns()]) },
+                                   screens: [Rect(x: 0, y: 0, w: 1000, h: 800)])
+        s.insert(1, tag: "1"); s.insert(2, tag: "1"); s.insert(3, tag: "2")
+        s.recordFocus(1); s.recordFocus(3)                 // was on 1, then on 3 (workspace 2)
+        s.focusClient(3)
+        try s.apply(Invocation(parsing: "focus back"))
+        #expect(s.focusedClient == 1 && s.currentTag == "1")
+        s.recordFocus(1)
+        try s.apply(Invocation(parsing: "focus back"))
+        #expect(s.focusedClient == 3 && s.currentTag == "2")
+        s.remove(1)                                         // closed windows drop out of history
+        #expect(s.previouslyFocused == nil)
+    }
+}

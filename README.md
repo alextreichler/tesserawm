@@ -36,6 +36,7 @@ It needs macOS 13 or later and the Xcode Command Line Tools.
 | `ctrl-1..9` | go to workspace |
 | `ctrl-shift-1..9` | move window to workspace |
 | `alt-j` / `alt-k` | focus next / previous |
+| `alt-tab` | back to the window you were in before |
 | `alt-shift-j` / `alt-shift-k` | swap with next / previous |
 | `alt-l` / `alt-h` | make the focused window bigger / smaller (`alt-=` evens them out) |
 | `alt-space` | next layout |

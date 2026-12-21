@@ -58,6 +58,8 @@ public struct StackSet<C: Hashable> {
     /// on external displays (1 = fill). `singleWindowOnBuiltin` applies it to laptop screens too.
     public var singleWindowWidth = 1.0
     public var singleWindowOnBuiltin = false
+    /// Windows in the order they last had focus, most recent first (for `focus back`).
+    public private(set) var focusHistory: [C] = []
 
     public init(tags: [String], layouts: () -> LayoutStack, screens areas: [Rect]) {
         precondition(!tags.isEmpty, "need at least one workspace tag")
@@ -189,6 +191,7 @@ public struct StackSet<C: Hashable> {
     /// Remove a client. Returns the tag it was on.
     @discardableResult
     public mutating func remove(_ c: C) -> String? {
+        focusHistory.removeAll { $0 == c }
         if let name = scratchpadName(of: c) { scratchpads[name] = nil }
         stashed.remove(c)
         guard let w = owner.removeValue(forKey: c) else { return nil }
@@ -286,6 +289,19 @@ public struct StackSet<C: Hashable> {
         let tiled = workspaces[wi].clients.filter { !floating.contains($0) }
         guard tiled.count > 1, let i = tiled.firstIndex(of: c) else { return }
         workspaces[wi].layouts.handle(.resizeTo(index: i, count: tiled.count, width: w / area.w, height: h / area.h))
+    }
+
+    /// The backend saw this window get focus (by any means): remember it for `focus back`.
+    public mutating func recordFocus(_ c: C) {
+        guard focusHistory.first != c else { return }
+        focusHistory.removeAll { $0 == c }
+        focusHistory.insert(c, at: 0)
+        if focusHistory.count > 32 { focusHistory.removeLast() }
+    }
+
+    /// The most recently focused window other than the focused one, wherever it is.
+    public var previouslyFocused: C? {
+        focusHistory.first { $0 != focusedClient && contains($0) }
     }
 
     /// Make the focused tiled window bigger or smaller, in whatever way the layout allows.

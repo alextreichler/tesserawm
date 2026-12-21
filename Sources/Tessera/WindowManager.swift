@@ -56,6 +56,9 @@ public final class WindowManager {
     var mouseMonitor: Any?
     var lastHoverCheck: UInt64 = 0
     var hoverRetryPending = false
+    /// Until then, focus moving to a hidden window is macOS's doing, not the user's.
+    var quietUntil = DispatchTime.now()
+    var lastWorkspace: Int?
     /// The last plan applied, for hit-testing the pointer without recomputing layouts.
     var lastPlan = Plan<WindowID>()
 
@@ -505,6 +508,7 @@ public final class WindowManager {
         apps[w.pid]?.windows.remove(id)
         dormant.removeValue(forKey: id)
         state.remove(id)
+        quietUntil = .now() + 0.5
         borders?.forget(id)
         if lastFocused == id { lastFocused = nil }
         if !subscribers.isEmpty { broadcast(["event": "window-removed", "id": id]) }
@@ -517,9 +521,21 @@ public final class WindowManager {
 
     /// The user focused a window (click, Cmd-Tab, app activation).
     func userFocused(_ id: WindowID) {
-        guard state.contains(id), state.isVisible(id), lastFocused != id else { return }
+        guard state.contains(id), lastFocused != id else { return }
         lastFocused = id
-        state.noteFocused(id)
+        state.recordFocus(id)
+        if state.isVisible(id) {
+            state.noteFocused(id)
+        } else if DispatchTime.now() < quietUntil {
+            // macOS picking a new front app after a window closed or a workspace changed:
+            // not the user. The refresh below puts focus back on this workspace.
+            setNeedsRefresh()
+            return
+        } else {
+            // Cmd-Tab, the Dock or a notification picked a window on a hidden workspace:
+            // go there, or the app comes forward with its window still parked off screen.
+            state.focusClient(id)
+        }
         // Cmd-Tab, Dock clicks, notifications: bring the pointer along too. A click needs
         // nothing, since the pointer is already inside the window it clicked.
         if config.mouseFollowsFocus, let w = windows[id] { warpPointer(to: w) }
@@ -633,6 +649,10 @@ public final class WindowManager {
         let plan = state.plan()
         let writes = apply(plan)
         lastPlan = plan
+        if state.currentWorkspaceIndex != lastWorkspace {
+            lastWorkspace = state.currentWorkspaceIndex
+            quietUntil = .now() + 0.5
+        }
 
         var restacked = false
         if plan.raise != lastRaised {
@@ -643,6 +663,7 @@ public final class WindowManager {
         if let id = plan.focus, id != lastFocused, let w = windows[id] {
             focus(w)
             lastFocused = id
+            state.recordFocus(id)
             restacked = true
         }
         if let borders { updateBorders(borders, plan, restacked: restacked || writes > 0) }

@@ -53,7 +53,7 @@ hidden window back on screen.
 | `mod-return` | promote to main | `mod-shift-return` | new terminal |
 | `mod-h` / `mod-l` | focused window smaller / bigger (`mod-=` resets) | `mod-,` / `mod-.` | more / fewer main windows |
 | `mod-space` / `mod-shift-space` | next / previous layout | `mod-r` / `mod-m` | rotate / mirror layout |
-| `mod-tab` | previous workspace | `mod-[` / `mod-]` | cycle workspaces |
+| `mod-tab` / `mod-shift-tab` | previous window (any workspace) / previous workspace | `mod-[` / `mod-]` | cycle workspaces |
 | `mod-w` / `mod-e` | focus prev / next screen | `mod-shift-w` / `mod-shift-e` | move window to prev / next screen |
 | `mod-t` | toggle floating | `mod-shift-q` | close window |
 | `mod-shift-r` | reload config | `mod-ctrl-shift-q` | quit Tessera |
