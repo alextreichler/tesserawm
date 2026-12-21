@@ -37,6 +37,7 @@ It needs macOS 13 or later and the Xcode Command Line Tools.
 | `ctrl-shift-1..9` | move window to workspace |
 | `alt-j` / `alt-k` | focus next / previous |
 | `alt-shift-j` / `alt-shift-k` | swap with next / previous |
+| `alt-l` / `alt-h` | make the focused window bigger / smaller (`alt-=` evens them out) |
 | `alt-space` | next layout |
 | `alt-return` | make the focused window the main one |
 | `alt-shift-return` | new terminal |

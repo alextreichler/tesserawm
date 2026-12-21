@@ -49,6 +49,30 @@ public struct Rect: Equatable, Hashable, Sendable, CustomStringConvertible {
         }
     }
 
+    /// Columns sized by relative weights, the rounding remainder absorbed by the last.
+    public func columns(weights: [Double]) -> [Rect] {
+        let total = weights.reduce(0, +)
+        guard !weights.isEmpty, total > 0 else { return columns(weights.count) }
+        var left = x
+        return weights.enumerated().map { i, wt in
+            let width = i == weights.count - 1 ? maxX - left : (w * wt / total).rounded(.down)
+            defer { left += width }
+            return Rect(x: left, y: y, w: width, h: h)
+        }
+    }
+
+    /// Rows sized by relative weights, the rounding remainder absorbed by the last.
+    public func rows(weights: [Double]) -> [Rect] {
+        let total = weights.reduce(0, +)
+        guard !weights.isEmpty, total > 0 else { return rows(weights.count) }
+        var top = y
+        return weights.enumerated().map { i, wt in
+            let height = i == weights.count - 1 ? maxY - top : (h * wt / total).rounded(.down)
+            defer { top += height }
+            return Rect(x: x, y: top, w: w, h: height)
+        }
+    }
+
     /// `n` equal columns, the rounding remainder absorbed by the last.
     public func columns(_ n: Int) -> [Rect] {
         guard n > 0 else { return [] }

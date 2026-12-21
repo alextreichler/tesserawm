@@ -279,6 +279,27 @@ public struct StackSet<C: Hashable> {
     public mutating func previousLayout() { workspaces[currentWorkspaceIndex].layouts.previous() }
     public mutating func sendLayoutMessage(_ m: LayoutMessage) { workspaces[currentWorkspaceIndex].layouts.handle(m) }
 
+    /// The user resized a tiled window with the mouse to `size`: refit its workspace's
+    /// layout around it. `area` is the screen it is on.
+    public mutating func resized(_ c: C, to w: Double, _ h: Double, in area: Rect) {
+        guard let wi = owner[c], !floating.contains(c), area.w > 0, area.h > 0 else { return }
+        let tiled = workspaces[wi].clients.filter { !floating.contains($0) }
+        guard tiled.count > 1, let i = tiled.firstIndex(of: c) else { return }
+        workspaces[wi].layouts.handle(.resizeTo(index: i, count: tiled.count, width: w / area.w, height: h / area.h))
+    }
+
+    /// Make the focused tiled window bigger or smaller, in whatever way the layout allows.
+    /// Returns false if the focused window is floating (resize it by dragging instead).
+    @discardableResult
+    public mutating func resizeFocused(grow: Bool) -> Bool {
+        guard let f = focusedClient else { return true }
+        guard !floating.contains(f) else { return false }
+        let tiled = currentWorkspace.clients.filter { !floating.contains($0) }
+        guard tiled.count > 1, let i = tiled.firstIndex(of: f) else { return true }
+        sendLayoutMessage(.resize(index: i, count: tiled.count, grow: grow))
+        return true
+    }
+
     /// Select a layout by id on the current workspace. Returns false if there is no such layout.
     public mutating func selectLayout(_ id: String) -> Bool { workspaces[currentWorkspaceIndex].layouts.select(id) }
 

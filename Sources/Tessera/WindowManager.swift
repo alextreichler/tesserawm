@@ -595,7 +595,11 @@ public final class WindowManager {
         d.timer.invalidate()
         drag = nil
         windows[d.id]?.frame = nil // snap back unless it moves
-        if config.dragToSwap, !d.resized, state.contains(d.id) {
+        if d.resized, let w = windows[d.id], let f = AX.frame(w.element),
+           let s = state.screen(containing: f.midX, f.midY) {
+            // Keep the new size: refit the other windows around it.
+            state.resized(d.id, to: f.w, f.h, in: state.screens[s].area)
+        } else if config.dragToSwap, !d.resized, state.contains(d.id) {
             let m = NSEvent.mouseLocation
             let x = m.x, y = Self.primaryHeight - m.y
             let plan = state.plan()

@@ -187,3 +187,65 @@ private func model() -> StackSet<WindowID> {
         #expect(s.focusedScreen == 0)
     }
 }
+
+@Suite struct ResizeTests {
+    let area = Rect(x: 0, y: 0, w: 900, h: 600)
+
+    @Test func columnsGrowTheFocusedOne() throws {
+        var s = StackSet<WindowID>(tags: ["1"], layouts: { LayoutStack([Columns()]) }, screens: [area])
+        s.insert(3); s.insert(2); s.insert(1)            // order 1 2 3, focus 1
+        try s.apply(Invocation(parsing: "focus down"))   // focus 2, the middle column
+        try s.apply(Invocation(parsing: "resize grow"))
+        let w = Dictionary(uniqueKeysWithValues: s.plan().place.map { ($0.0, $0.1.w) })
+        #expect(w[2]! > 300 && w[1]! < 300 && w[3]! < 300)
+        #expect(w.values.reduce(0, +) == 900)            // still fills the screen exactly
+        // Shrinking it twice makes it narrower than the others.
+        try s.apply(Invocation(parsing: "resize shrink")); try s.apply(Invocation(parsing: "resize shrink"))
+        let w2 = Dictionary(uniqueKeysWithValues: s.plan().place.map { ($0.0, $0.1.w) })
+        #expect(w2[2]! < w2[1]!)
+        try s.apply(Invocation(parsing: "resize reset"))
+        #expect(s.plan().place.allSatisfy { $0.1.w == 300 })
+    }
+
+    @Test func neverBelowAThird() {
+        var weights: [Double] = []
+        for _ in 0..<50 { weights.resize(.resize(index: 0, count: 3, grow: true)) }
+        #expect(weights[1] >= 1.0 / 3 - 1e-9 && weights[2] >= 1.0 / 3 - 1e-9)
+        #expect(abs(weights.reduce(0, +) - 3) < 1e-9)
+    }
+
+    @Test func mainAndStackGrowsWhicheverSideIsFocused() throws {
+        var s = StackSet<WindowID>(tags: ["1"], layouts: { LayoutStack([MainAndStack(ratio: 0.5)]) }, screens: [area])
+        s.insert(2); s.insert(1)                         // 1 main (focused), 2 stack
+        try s.apply(Invocation(parsing: "resize grow"))
+        #expect(s.plan().place.first { $0.0 == 1 }!.1.w > 450)
+        try s.apply(Invocation(parsing: "focus down"))
+        try s.apply(Invocation(parsing: "resize grow")); try s.apply(Invocation(parsing: "resize grow"))
+        #expect(s.plan().place.first { $0.0 == 2 }!.1.w > 450)
+    }
+
+    @Test func floatingCannotBeResizedByKey() throws {
+        var s = StackSet<WindowID>(tags: ["1"], layouts: { LayoutStack([Columns()]) }, screens: [area])
+        s.insert(1, floating: true)
+        #expect(throws: CommandError.self) { try s.apply(Invocation(parsing: "resize grow")) }
+    }
+}
+
+@Suite struct MouseResizeTests {
+    @Test func columnsKeepTheDraggedWidth() {
+        let area = Rect(x: 0, y: 0, w: 1000, h: 600)
+        var s = StackSet<WindowID>(tags: ["1"], layouts: { LayoutStack([Columns()]) }, screens: [area])
+        s.insert(2); s.insert(1)                        // two columns of 500
+        s.resized(1, to: 600, 600, in: area)            // dragged the edge out to 600
+        let w = Dictionary(uniqueKeysWithValues: s.plan().place.map { ($0.0, $0.1.w) })
+        #expect(w[1] == 600 && w[2] == 400)
+    }
+
+    @Test func mainAndStackTakesTheDraggedRatio() {
+        let area = Rect(x: 0, y: 0, w: 1000, h: 600)
+        var s = StackSet<WindowID>(tags: ["1"], layouts: { LayoutStack([MainAndStack(ratio: 0.5)]) }, screens: [area])
+        s.insert(2); s.insert(1)
+        s.resized(2, to: 300, 600, in: area)            // the stack window dragged to 300 wide
+        #expect(s.plan().place.first { $0.0 == 1 }!.1.w == 700)
+    }
+}

@@ -7,6 +7,13 @@ public enum LayoutMessage: Equatable, Sendable {
     case rotate         // flip the main area's orientation (side <-> bottom)
     case mirror         // put the main area on the other side
     case custom(String) // for user layouts
+    /// Make the window at `index` (of `count` tiled windows) bigger or smaller.
+    case resize(index: Int, count: Int, grow: Bool)
+    /// The user resized the window at `index` with the mouse: it should now take this share
+    /// of the screen's width and height. Each layout uses the axis it can change.
+    case resizeTo(index: Int, count: Int, width: Double, height: Double)
+    /// Back to the default sizes.
+    case resetSizes
 }
 
 /// A layout turns "n windows, this one focused, in this rect" into one rect per window.
@@ -38,9 +45,11 @@ public struct MainAndStack: Layout {
     public var mainCount: Int
     public var ratio: Double
     public var ratioStep: Double
+    public let defaultRatio: Double
 
     public init(position: Position = .left, mainCount: Int = 1, ratio: Double = 0.6, ratioStep: Double = 0.05) {
         self.position = position; self.mainCount = mainCount; self.ratio = ratio; self.ratioStep = ratioStep
+        defaultRatio = ratio
     }
 
     public static func side(mainCount: Int = 1, ratio: Double = 0.6) -> MainAndStack {
@@ -92,6 +101,16 @@ public struct MainAndStack: Layout {
         case .decMain: mainCount = max(0, mainCount - 1)
         case .expandMain: ratio = min(0.95, ratio + ratioStep)
         case .shrinkMain: ratio = max(0.05, ratio - ratioStep)
+        case .resize(let i, let n, let grow):
+            // Growing a main window grows the main area; growing a stacked one shrinks it.
+            let inMain = i < min(mainCount, n)
+            ratio = grow == inMain ? min(0.95, ratio + ratioStep) : max(0.05, ratio - ratioStep)
+        case .resizeTo(let i, let n, let w, let h):
+            guard n > 1 else { return }
+            let share = position == .left || position == .right ? w : h
+            let inMain = i < min(mainCount, n)
+            ratio = min(0.95, max(0.05, inMain ? share : 1 - share))
+        case .resetSizes: ratio = defaultRatio
         case .rotate:
             switch position {
             case .left: position = .top
@@ -121,20 +140,72 @@ public struct Monocle: Layout {
     }
 }
 
-/// Every window a full-height column, side by side, equal widths.
+/// Every window a full-height column, side by side. Equal widths until you resize one.
 public struct Columns: Layout {
+    /// Relative widths; only used while the window count matches. A new or closed window
+    /// starts over from equal widths.
+    public var weights: [Double] = []
     public init() {}
     public var name: String { "|||" }
-    public func layout(count: Int, focused: Int, in area: Rect) -> [Rect] { area.columns(count) }
-    public mutating func handle(_ message: LayoutMessage) {}
+    public func layout(count: Int, focused: Int, in area: Rect) -> [Rect] {
+        weights.count == count ? area.columns(weights: weights) : area.columns(count)
+    }
+    public mutating func handle(_ message: LayoutMessage) {
+        if case .resizeTo(let i, let n, let w, _) = message { weights.setShare(i, n, w) } else { weights.resize(message) }
+    }
 }
 
-/// Every window a full-width row, stacked top to bottom.
+/// Every window a full-width row, stacked top to bottom. Equal heights until resized.
 public struct Rows: Layout {
+    public var weights: [Double] = []
     public init() {}
     public var name: String { "☰" }
-    public func layout(count: Int, focused: Int, in area: Rect) -> [Rect] { area.rows(count) }
-    public mutating func handle(_ message: LayoutMessage) {}
+    public func layout(count: Int, focused: Int, in area: Rect) -> [Rect] {
+        weights.count == count ? area.rows(weights: weights) : area.rows(count)
+    }
+    public mutating func handle(_ message: LayoutMessage) {
+        if case .resizeTo(let i, let n, _, let h) = message { weights.setShare(i, n, h) } else { weights.resize(message) }
+    }
+}
+
+extension Array where Element == Double {
+    /// Grow or shrink one share by 15% of an equal share, keeping every share at least
+    /// a third of an equal one.
+    mutating func resize(_ m: LayoutMessage) {
+        switch m {
+        case .resize(let i, let n, let grow):
+            guard n > 1, i < n else { return }
+            if count != n { self = Array(repeating: 1, count: n) }
+            let floor = 1.0 / 3, step = 0.15
+            let target = grow ? self[i] + step : Swift.max(floor, self[i] - step)
+            // Take from (or give to) the others evenly, never pushing one below the floor.
+            var delta = target - self[i]
+            let others = indices.filter { $0 != i }
+            if delta > 0 {
+                let room = others.reduce(0) { $0 + Swift.max(0, self[$1] - floor) }
+                delta = Swift.min(delta, room)
+                guard delta > 0 else { return }
+                for j in others { self[j] -= delta * Swift.max(0, self[j] - floor) / room }
+            } else {
+                for j in others { self[j] -= delta / Double(others.count) }
+            }
+            self[i] += delta
+        case .resetSizes: self = []
+        default: break
+        }
+    }
+
+    /// Give share `share` (0...1) of the total to `i`, scaling the others to fill the rest.
+    mutating func setShare(_ i: Int, _ n: Int, _ share: Double) {
+        guard n > 1, i < n else { return }
+        if count != n { self = Array(repeating: 1, count: n) }
+        let floor = 1.0 / 3 / Double(n)            // a third of an equal share, as a fraction
+        let s = Swift.min(1 - floor * Double(n - 1), Swift.max(floor, share))
+        let othersTotal = indices.filter { $0 != i }.reduce(0) { $0 + self[$1] }
+        let total = Double(n)
+        for j in indices where j != i { self[j] = othersTotal > 0 ? self[j] / othersTotal * (1 - s) * total : (1 - s) * total / Double(n - 1) }
+        self[i] = s * total
+    }
 }
 
 /// A near-square grid.

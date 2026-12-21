@@ -29,6 +29,7 @@ public enum Command: Equatable, Sendable {
     case layoutPrev
     case layoutSet(String)
     case layoutMessage(LayoutMessage)
+    case resize(grow: Bool)
     case float(Bool?)            // nil toggles
     case order([WindowID])
     case scratchpad(String)           // toggle
@@ -85,6 +86,7 @@ public extension Command {
         .init(name: "screen", usage: "screen next|prev|<n>", summary: "Focus a screen (n starts at 1, ordered left to right).", acceptsWindow: false),
         .init(name: "move-to-screen", usage: "move-to-screen next|prev|<n> [--follow]", summary: "Move the focused (or --window) window to the workspace shown on another screen.", acceptsWindow: true),
         .init(name: "layout", usage: "layout next|prev|<name>|rotate|mirror", summary: "Change the current workspace's layout. Names: columns, rows, main-left, main-right, main-top, main-bottom, monocle, grid, centered.", acceptsWindow: false),
+        .init(name: "resize", usage: "resize grow|shrink|reset", summary: "Make the focused window wider/taller or smaller, in any tiled layout. `reset` goes back to even sizes.", acceptsWindow: false),
         .init(name: "main", usage: "main grow|shrink|more|fewer", summary: "Resize the main area, or change how many windows it holds.", acceptsWindow: false),
         .init(name: "float", usage: "float toggle|on|off", summary: "Float or tile the focused (or --window) window.", acceptsWindow: true),
         .init(name: "order", usage: "order <window-id>...", summary: "Reorder the current workspace: the listed windows first, in that order (first = main).", acceptsWindow: false),
@@ -200,6 +202,13 @@ public extension Invocation {
             case "rotate": cmd = .layoutMessage(.rotate)
             case "mirror": cmd = .layoutMessage(.mirror)
             case let n: cmd = .layoutSet(n)
+            }
+        case "resize":
+            switch try one("grow|shrink|reset") {
+            case "grow", "wider", "bigger": cmd = .resize(grow: true)
+            case "shrink", "narrower", "smaller": cmd = .resize(grow: false)
+            case "reset": cmd = .layoutMessage(.resetSizes)
+            default: throw CommandError("usage: resize grow|shrink|reset")
             }
         case "main":
             switch try one("grow|shrink|more|fewer") {
@@ -324,6 +333,8 @@ public extension StackSet where C == WindowID {
                 throw CommandError("no layout '\(name)' on this workspace. Layouts: \(currentWorkspace.layouts.ids.joined(separator: ", "))")
             }
         case .layoutMessage(let m): sendLayoutMessage(m)
+        case .resize(let grow):
+            guard resizeFocused(grow: grow) else { throw CommandError("the focused window is floating: drag its edges to resize it") }
         case .float(let on):
             let w = try target()
             setFloating(w, on ?? !isFloating(w))

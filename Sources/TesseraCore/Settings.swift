@@ -105,7 +105,7 @@ public struct Settings: Sendable {
         ("mod-return", "promote"), ("mod-shift-return", "exec $terminal"),
         ("mod-shift-q", "close"), ("mod-t", "float toggle"),
         ("mod-space", "layout next"), ("mod-shift-space", "layout prev"),
-        ("mod-h", "main shrink"), ("mod-l", "main grow"),
+        ("mod-h", "resize shrink"), ("mod-l", "resize grow"), ("mod-equal", "resize reset"),
         ("mod-comma", "main more"), ("mod-period", "main fewer"),
         ("mod-r", "layout rotate"), ("mod-m", "layout mirror"),
         ("mod-tab", "workspace back"),

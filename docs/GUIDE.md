@@ -51,7 +51,7 @@ hidden window back on screen.
 | `ctrl-1..9` | view workspace | `ctrl-shift-1..9` | move window to workspace |
 | `mod-j` / `mod-k` | focus down / up | `mod-shift-j` / `mod-shift-k` | swap down / up |
 | `mod-return` | promote to main | `mod-shift-return` | new terminal |
-| `mod-h` / `mod-l` | shrink / grow main | `mod-,` / `mod-.` | more / fewer main windows |
+| `mod-h` / `mod-l` | focused window smaller / bigger (`mod-=` resets) | `mod-,` / `mod-.` | more / fewer main windows |
 | `mod-space` / `mod-shift-space` | next / previous layout | `mod-r` / `mod-m` | rotate / mirror layout |
 | `mod-tab` | previous workspace | `mod-[` / `mod-]` | cycle workspaces |
 | `mod-w` / `mod-e` | focus prev / next screen | `mod-shift-w` / `mod-shift-e` | move window to prev / next screen |
@@ -239,7 +239,8 @@ rearrange Spaces based on most recent use".
 
 - Native fullscreen windows are left alone, since they live on their own Space.
 - `focus-follows-mouse` focuses a window when the pointer is over it, but only if it is really the topmost thing there (not under a menu, popup or Alfred), and never mid-drag. `mouse-follows-focus` works the other way round: it moves the pointer to the window you focus with the keyboard.
-- Resizing a tiled window with the mouse snaps it back. Use `A-h` / `A-l`.
+- Resizing a tiled window with the mouse keeps the new size and refits its neighbours, but
+  only along the axis the layout can change (width in columns, height in rows).
 - Key codes assume an ANSI layout for the punctuation keys.
 - Borders follow a window when Tessera or the app moves it, and when you drag a floating
   window, but they are hidden while you drag a tiled one. Where a floating window overlaps
