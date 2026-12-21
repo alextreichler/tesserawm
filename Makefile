@@ -1,5 +1,5 @@
 PREFIX ?= $(HOME)/Applications
-APP    := $(PREFIX)/Tessera.app
+APP    := $(PREFIX)/TesseraWM.app
 AGENT  := $(HOME)/Library/LaunchAgents/dev.tessera.wm.plist
 
 .PHONY: build test bench install link run restart debug autostart autostart-status unautostart clean

@@ -143,6 +143,11 @@ public struct Config {
         Rule(app: "com.apple.ActivityMonitor", .float),
         Rule(app: "com.apple.archiveutility", .float),
         Rule(app: "com.apple.finder", title: "^(Copy|Move|Info)", .float),
+        // Screenshot tools: their pinned shots and editors float above your windows.
+        Rule(app: "org.flameshot", .float),
+        Rule(app: "pl.maketheweb.cleanshotx", .float),
+        Rule(app: "cc.ffitch.shottr", .float),
+        Rule(app: "com.apple.screenshot.launcher", .float),
     ]
 }
 

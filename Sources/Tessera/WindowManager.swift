@@ -453,6 +453,13 @@ public final class WindowManager {
         }
         guard subrole == kAXStandardWindowSubrole || subrole == kAXDialogSubrole else { return }
         if AX.bool(e, "AXFullScreen") { return } // native fullscreen lives on its own Space
+        // A window over a whole display, menu bar included, is an overlay: a screenshot
+        // tool's selection (Flameshot, CleanShot), a screen ruler or a presenter's curtain.
+        // Tiling it would shrink it into a tile and break what it is for.
+        if let f = AX.frame(e), Self.coversDisplay(f) {
+            if debug { log("ignore overlay \(id) \(app.name) \(f)") }
+            return
+        }
 
         let info = WindowInfo(
             id: id, pid: app.pid, appName: app.name, bundleID: app.running.bundleIdentifier,
@@ -1008,7 +1015,7 @@ public final class WindowManager {
         menu.addItem(MenuAction("Retile", "r") { [unowned self] in rescan() })
         menu.addItem(MenuAction("Reload Config", "l") { [unowned self] in try? reload() })
         menu.addItem(.separator())
-        menu.addItem(MenuAction("Quit Tessera", "q") { [unowned self] in quit() })
+        menu.addItem(MenuAction("Quit TesseraWM", "q") { [unowned self] in quit() })
     }
 
     /// One short line: the workspaces that have windows (plus the current one), with the
@@ -1046,7 +1053,7 @@ public final class WindowManager {
             out.append(NSAttributedString(string: tag, attributes: attrs))
         }
         button.attributedTitle = out
-        button.toolTip = configProblem ?? "Tessera: workspace \(state.currentTag), layout \(state.currentWorkspace.layouts.currentID)"
+        button.toolTip = configProblem ?? "TesseraWM: workspace \(state.currentTag), layout \(state.currentWorkspace.layouts.currentID)"
     }
 
     // MARK: - Geometry
@@ -1064,6 +1071,16 @@ public final class WindowManager {
         }
         return all.isEmpty ? [(Rect(x: 0, y: 0, w: 1440, h: 900), false)]
             : all.sorted { ($0.area.x, $0.area.y) < ($1.area.x, $1.area.y) }
+    }
+
+    /// Does this frame cover some display entirely, menu bar included? Ordinary windows
+    /// cannot reach over the menu bar, so only overlays do.
+    static func coversDisplay(_ f: Rect) -> Bool {
+        let h = primaryHeight
+        return NSScreen.screens.contains { s in
+            let d = s.frame, top = h - d.maxY
+            return f.x <= d.minX + 1 && f.y <= top + 1 && f.maxX >= d.maxX - 1 && f.maxY >= top + d.height - 1
+        }
     }
 
     static func screenAreas() -> [Rect] {

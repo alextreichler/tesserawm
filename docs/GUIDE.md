@@ -1,4 +1,4 @@
-# Tessera guide
+# TesseraWM guide
 
 The full reference. The [README](../README.md) is the short version.
 
@@ -21,7 +21,7 @@ Sources/
 
 ```sh
 make test        # unit tests: model, layouts, config parser, command language, socket protocol
-make run         # build ~/Applications/Tessera.app and launch it
+make run         # build ~/Applications/TesseraWM.app and launch it
 make link        # put the `tessera` CLI on your PATH (~/.local/bin)
 make autostart   # optional: start at login (launchd), `make unautostart` to undo
 ```

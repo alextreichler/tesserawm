@@ -1,8 +1,8 @@
-<p align="center"><img src="Resources/AppIcon.png" width="128" alt="Tessera icon"></p>
+<p align="center"><img src="Resources/AppIcon.png" width="128" alt="TesseraWM icon"></p>
 
-# Tessera
+# TesseraWM
 
-A small, fast tiling window manager for macOS, written in Swift with nothing but Apple's own
+TesseraWM (Tessera for short) is a small, fast tiling window manager for macOS, written in Swift with nothing but Apple's own
 frameworks. No dependencies, and it doesn't need SIP turned off.
 
 It's a personal project, inspired by [penrose](https://github.com/sminez/penrose), the Rust
@@ -21,7 +21,7 @@ rip parts out, and hack on it however you like.
 ## Install
 
 ```sh
-make run         # build ~/Applications/Tessera.app and launch it
+make run         # build ~/Applications/TesseraWM.app and launch it
 make link        # put the `tessera` CLI on your PATH
 make autostart   # optional: start at login
 ```

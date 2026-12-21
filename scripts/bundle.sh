@@ -1,10 +1,10 @@
 #!/bin/sh
-# Build Tessera.app. macOS grants Accessibility permission per app bundle, so a real
+# Build TesseraWM.app. macOS grants Accessibility permission per app bundle, so a real
 # bundle with a stable identifier is much nicer than running the bare binary.
 set -eu
 cd "$(dirname "$0")/.."
 DEST="${1:-$HOME/Applications}"
-APP="$DEST/Tessera.app"
+APP="$DEST/TesseraWM.app"
 
 swift build -c release --product tessera
 BIN="$(swift build -c release --product tessera --show-bin-path)/tessera"
@@ -18,7 +18,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
   <key>CFBundleIdentifier</key><string>dev.tessera.wm</string>
-  <key>CFBundleName</key><string>Tessera</string>
+  <key>CFBundleName</key><string>TesseraWM</string>
+  <key>CFBundleDisplayName</key><string>TesseraWM</string>
   <key>CFBundleExecutable</key><string>tessera</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>

@@ -63,7 +63,7 @@ public enum TesseraCLI {
             err(resp["error"] as? String ?? "unknown error")
             return 1
         } catch IPCClient.Failure.notRunning {
-            err("Tessera is not running. Start it with `open ~/Applications/Tessera.app` (or `tessera start`).")
+            err("Tessera is not running. Start it with `open ~/Applications/TesseraWM.app` (or `tessera start`).")
             return 3
         } catch {
             err("lost connection to Tessera")
