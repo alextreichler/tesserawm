@@ -41,6 +41,7 @@ final class SettingsModel: ObservableObject {
     @Published var mod = "alt" { didSet { save("mod", .string(mod)) } }
     @Published var terminal = "" // saved on submit
     @Published var mouseFollowsFocus = false { didSet { save("mouse-follows-focus", .bool(mouseFollowsFocus)) } }
+    @Published var focusFollowsMouse = false { didSet { save("focus-follows-mouse", .bool(focusFollowsMouse)) } }
     @Published var dragToSwap = true { didSet { save("drag-to-swap", .bool(dragToSwap)) } }
     // Layout
     @Published var defaultLayout = "columns" { didSet { saveCycle() } }
@@ -75,7 +76,7 @@ final class SettingsModel: ObservableObject {
         let t = text
         guard let s = try? Settings.parse(t) else { problems = ["The config file has an error; fix it or run `tessera config check`."]; return }
         mod = s.mod; terminal = s.terminal
-        mouseFollowsFocus = s.mouseFollowsFocus; dragToSwap = s.dragToSwap
+        mouseFollowsFocus = s.mouseFollowsFocus; focusFollowsMouse = s.focusFollowsMouse; dragToSwap = s.dragToSwap
         defaultLayout = s.layoutCycle.first ?? "columns"
         inCycle = Set(s.layoutCycle)
         mainRatio = s.mainRatio; singleWidth = s.singleWidth; singleOnLaptop = s.singleOnBuiltin
@@ -169,7 +170,8 @@ struct SettingsView: View {
             TextField("Terminal command", text: $model.terminal)
                 .onSubmit { model.saveTerminal() }
                 .font(.system(.body, design: .monospaced))
-            Toggle("Mouse follows focus", isOn: $model.mouseFollowsFocus)
+            Toggle("Focus follows mouse: hovering a window focuses it", isOn: $model.focusFollowsMouse)
+            Toggle("Mouse follows focus: keyboard focus moves the pointer", isOn: $model.mouseFollowsFocus)
             Toggle("Drag a tiled window onto another to swap them", isOn: $model.dragToSwap)
         }
         .formStyle(.grouped)

@@ -53,6 +53,11 @@ public final class WindowManager {
     var started = false
     var menuDelegate: StatusMenu?
     var settingsWindow: SettingsController?
+    var mouseMonitor: Any?
+    var lastHoverCheck: UInt64 = 0
+    var hoverRetryPending = false
+    /// The last plan applied, for hit-testing the pointer without recomputing layouts.
+    var lastPlan = Plan<WindowID>()
 
     public init(_ config: Config, configPath: String? = nil) {
         self.config = config
@@ -167,6 +172,7 @@ public final class WindowManager {
         config = new
         applyModelSettings()
         setupBorders()
+        setupFocusFollowsMouse()
         registerKeys()
         if layoutsChanged {
             state.setLayouts(config.layouts)
@@ -292,6 +298,7 @@ public final class WindowManager {
         subscribeWorkspace()
         if config.statusBar && statusItem == nil { setupStatusBar() }
         setupBorders()
+        setupFocusFollowsMouse()
 
         // Adopt existing windows onto the workspace of the screen they are on.
         for running in NSWorkspace.shared.runningApplications { observe(running, adopting: true) }
@@ -621,6 +628,7 @@ public final class WindowManager {
         let t0 = debug ? DispatchTime.now() : nil
         let plan = state.plan()
         let writes = apply(plan)
+        lastPlan = plan
 
         var restacked = false
         if plan.raise != lastRaised {
@@ -746,6 +754,75 @@ public final class WindowManager {
             AX.set(app.element, kAXFrontmostAttribute, kCFBooleanTrue)
         }
         if config.mouseFollowsFocus { warpPointer(to: w) }
+    }
+
+    // MARK: - Focus follows mouse
+
+    func setupFocusFollowsMouse() {
+        if config.focusFollowsMouse, mouseMonitor == nil {
+            mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [unowned self] _ in pointerMoved() }
+        } else if !config.focusFollowsMouse, let m = mouseMonitor {
+            NSEvent.removeMonitor(m)
+            mouseMonitor = nil
+        }
+    }
+
+    /// Runs on every pointer move, so the common case (still over the focused window, or
+    /// over no managed window) is a few rect checks with no system calls.
+    func pointerMoved() {
+        guard drag == nil, NSEvent.pressedMouseButtons == 0 else { return }
+        let m = NSEvent.mouseLocation
+        let x = m.x, y = Self.primaryHeight - m.y
+        guard let id = managedWindow(atX: x, y), id != lastFocused, id != state.focusedClient else { return }
+        // Only if that window really is what is under the pointer: not a menu, popup,
+        // Alfred, a notification, or another app's window on top of it.
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard now - lastHoverCheck > 100_000_000 else { // at most 10 checks a second
+            if !hoverRetryPending { // the pointer may stop here: check again shortly
+                hoverRetryPending = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                    self?.hoverRetryPending = false
+                    self?.pointerMoved()
+                }
+            }
+            return
+        }
+        lastHoverCheck = now
+        guard Self.topWindow(atX: x, y) == id else { return }
+        state.noteFocused(id)
+        // Focusing raises the window; keep floating windows above the tiled ones.
+        if !state.isFloating(id), !lastPlan.showFloating.isEmpty { lastRaised = [] }
+        refresh()
+    }
+
+    /// The managed, visible window whose frame contains the point: floating ones first,
+    /// since they sit on top.
+    func managedWindow(atX x: Double, _ y: Double) -> WindowID? {
+        for id in lastPlan.showFloating.reversed() {
+            if let f = windows[id]?.actual ?? windows[id]?.frame, f.contains(x: x, y: y) { return id }
+        }
+        for (id, r) in lastPlan.place {
+            if (windows[id]?.actual ?? r).contains(x: x, y: y) { return id }
+        }
+        return nil
+    }
+
+    /// The topmost ordinary window at a point, ignoring Tessera's own (borders are
+    /// click-through windows that cover their window). nil if something above the
+    /// normal window level (a menu, panel or overlay) is there.
+    static func topWindow(atX x: Double, _ y: Double) -> WindowID? {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return nil }
+        let me = Int(getpid())
+        for w in list {
+            guard let b = w[kCGWindowBounds as String] as? [String: Double],
+                  let bx = b["X"], let by = b["Y"], let bw = b["Width"], let bh = b["Height"],
+                  x >= bx, x < bx + bw, y >= by, y < by + bh else { continue }
+            if (w[kCGWindowOwnerPID as String] as? Int) == me { continue }
+            if let a = w[kCGWindowAlpha as String] as? Double, a <= 0 { continue }
+            guard (w[kCGWindowLayer as String] as? Int) == 0 else { return nil }
+            return (w[kCGWindowNumber as String] as? Int).map { WindowID($0) }
+        }
+        return nil
     }
 
     // MARK: - Borders

@@ -32,6 +32,7 @@ public struct Plan<C: Hashable> {
     public var focus: C?
     /// Windows to raise in order (last ends up on top). Used by Monocle so the focused window is on top.
     public var raise: [C] = []
+    public init() {}
 }
 
 /// The pure model of the window manager (penrose's `StackSet`).

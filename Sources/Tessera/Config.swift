@@ -59,6 +59,8 @@ public struct Config {
     public var scratchpads: [Scratchpad] = []
     /// Coloured outlines around windows.
     public var borders = BorderSpec()
+    /// Focus the window under the pointer.
+    public var focusFollowsMouse = false
     /// Share of the screen's width for a workspace's only window (1 = fill), on external
     /// displays; on the laptop screen too if `singleWindowOnLaptop`.
     public var singleWindowWidth = 1.0
@@ -111,6 +113,7 @@ public struct Config {
             scratchpads.append(Scratchpad(sp))
         }
         borders = s.borders
+        focusFollowsMouse = s.focusFollowsMouse
         singleWindowWidth = s.singleWidth
         singleWindowOnLaptop = s.singleOnBuiltin
         layoutKey = "\(s.layoutCycle)|\(s.mainRatio)|\(s.mainCount)|\(s.gapsOuter)|\(s.gapsInner)"

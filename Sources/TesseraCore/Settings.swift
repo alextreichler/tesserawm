@@ -82,6 +82,8 @@ public struct Settings: Sendable {
     public var singleOnBuiltin = false
     public var mainCount = 1
     public var mouseFollowsFocus = false
+    /// Focus the window under the pointer as it moves.
+    public var focusFollowsMouse = false
     public var dragToSwap = true
     public var statusBar = true
     public var keys: [(chord: KeyChord, command: Invocation)] = []
@@ -154,7 +156,7 @@ public struct Settings: Sendable {
             for k in t.keys.sorted() where !known.contains(k) { w.append("unknown setting '\(path)\(k)'") }
         }
 
-        unknown(doc, ["mod", "terminal", "workspaces", "mouse-follows-focus", "drag-to-swap", "status-bar",
+        unknown(doc, ["mod", "terminal", "workspaces", "mouse-follows-focus", "focus-follows-mouse", "drag-to-swap", "status-bar",
                       "default-keys", "gaps", "layout", "keys", "rules", "scratchpads", "borders"], "")
         if let v = get(doc, "mod", "", { $0.string }) { s.mod = v }
         if let v = get(doc, "terminal", "", { $0.string }) { s.terminal = v }
@@ -164,6 +166,7 @@ public struct Settings: Sendable {
             else { s.workspaces = v }
         }
         if let v = get(doc, "mouse-follows-focus", "", { $0.bool }) { s.mouseFollowsFocus = v }
+        if let v = get(doc, "focus-follows-mouse", "", { $0.bool }) { s.focusFollowsMouse = v }
         if let v = get(doc, "drag-to-swap", "", { $0.bool }) { s.dragToSwap = v }
         if let v = get(doc, "status-bar", "", { $0.bool }) { s.statusBar = v }
 
@@ -299,7 +302,8 @@ public struct Settings: Sendable {
     mod = "alt"                       # what "mod" means below: alt, ctrl, cmd, shift, or combos like "ctrl-alt"
     terminal = "open -na Terminal"    # used by "exec $terminal"
     workspaces = ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
-    mouse-follows-focus = false
+    mouse-follows-focus = false       # move the pointer to the window you focus with the keyboard
+    focus-follows-mouse = false       # focus the window under the pointer
     drag-to-swap = true               # drag a tiled window onto another to swap them
     status-bar = true
     default-keys = true               # set false to start from an empty keymap

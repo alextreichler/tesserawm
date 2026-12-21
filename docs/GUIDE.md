@@ -79,6 +79,7 @@ takes effect; the previous config stays active and the menu bar shows ⚠.
 mod = "alt"
 terminal = "open -na Ghostty"
 mouse-follows-focus = true
+focus-follows-mouse = true                  # hovering a window focuses it
 
 [gaps]
 outer = 8
@@ -237,7 +238,7 @@ rearrange Spaces based on most recent use".
 ## Known limitations
 
 - Native fullscreen windows are left alone, since they live on their own Space.
-- No focus-follows-mouse: it would need an event tap. `mouse-follows-focus` works the other way round: it moves the pointer to the window you focus with the keyboard.
+- `focus-follows-mouse` focuses a window when the pointer is over it, but only if it is really the topmost thing there (not under a menu, popup or Alfred), and never mid-drag. `mouse-follows-focus` works the other way round: it moves the pointer to the window you focus with the keyboard.
 - Resizing a tiled window with the mouse snaps it back. Use `A-h` / `A-l`.
 - Key codes assume an ANSI layout for the punctuation keys.
 - Borders follow a window when Tessera or the app moves it, and when you drag a floating
