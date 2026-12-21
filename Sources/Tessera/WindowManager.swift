@@ -248,7 +248,7 @@ public final class WindowManager {
     static func otherWindowManager() -> String? {
         let apps: [String: String] = [
             "bobko.aerospace": "AeroSpace", "com.amethyst.Amethyst": "Amethyst",
-            "dev.glazewm": "GlazeWM", "com.github.karinushka.paneru": "paneru",
+            "dev.glazewm": "GlazeWM", "com.github.karinushka.paneru": "paneru", "com.barut.OmniWM": "OmniWM",
         ]
         for app in NSWorkspace.shared.runningApplications {
             guard let id = app.bundleIdentifier, let name = apps[id] else { continue }

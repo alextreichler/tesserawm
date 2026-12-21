@@ -35,7 +35,7 @@ a stable code-signing identity (a self-signed one is fine) to avoid re-granting.
 that starts Tessera at every login and restarts it if it crashes. Quitting it yourself
 keeps it quit until the next login. It logs to `~/Library/Logs/Tessera.log`; check it
 with `make autostart-status`. If another tiling window manager is running (AeroSpace,
-yabai, Amethyst, paneru, GlazeWM), Tessera waits, showing ⏸ in the menu bar, and takes
+yabai, Amethyst, paneru, GlazeWM, OmniWM), Tessera waits, showing ⏸ in the menu bar, and takes
 over when that one quits, so the two never fight over windows.
 
 `make debug` runs it in the foreground with per-keypress and per-refresh timings.
