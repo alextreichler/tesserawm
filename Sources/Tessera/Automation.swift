@@ -43,6 +43,9 @@ extension WindowManager {
         switch name {
         case "ping":
             ok(["version": TesseraVersion.current, "pid": Int(getpid()), "config": configPath.map { $0 as Any } ?? NSNull()])
+        case "stats":
+            if args.contains("--reset") { stats.reset() }
+            ok(stats.json)
         case "settings":
             guard let path = configPath else { conn.reply(["ok": false, "error": "no config file: this Tessera was configured in Swift"]); return }
             if settingsWindow == nil { settingsWindow = SettingsController(path: path) }

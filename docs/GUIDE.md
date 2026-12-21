@@ -201,6 +201,13 @@ How penrose concepts map:
 
 ## Performance
 
+`tessera stats` reports recent refresh timings per phase (p50/p95/max), measured on your own
+windows; `tessera stats --reset` starts over. On a MacBook with six windows, switching
+workspaces takes about 5ms: windows coming back from a hidden workspace keep their size, so
+they need a single position write, and focusing the new window runs in parallel with the
+other apps' moves. Resizing is bounded by how fast each app redraws (~15ms per window for
+Chrome or Electron apps).
+
 The X11 model penrose uses doesn't carry over to macOS: every window operation is a
 synchronous IPC call into the owning app. Tessera is built around keeping those calls few
 and never letting one block another:

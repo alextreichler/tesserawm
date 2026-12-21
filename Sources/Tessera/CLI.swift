@@ -179,6 +179,7 @@ public enum TesseraCLI {
       tessera subscribe [events...]     stream JSON events: focus, workspace, layout, window-added, window-removed
       tessera commands [--json]         list every command
       tessera settings                  open the settings window (also in the menu bar)
+      tessera stats [--reset]           refresh timings per phase (plan, apply+focus, raise, pointer, borders)
       tessera config path|check|init    find, validate or create the config file
       tessera ai                        a guide for AI agents driving Tessera
 

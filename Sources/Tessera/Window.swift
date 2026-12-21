@@ -33,6 +33,9 @@ final class Window {
     /// The frame the app actually took after our last write (apps may round or clamp it).
     /// Only read when borders are on.
     var actual: Rect?
+    /// When we last wrote this window's frame: move/resize notifications shortly after are
+    /// our own echo, not the user or the app.
+    var wroteAt: UInt64 = 0
 
     init(id: WindowID, pid: pid_t, element: AXUIElement, info: WindowInfo) {
         self.id = id; self.pid = pid; self.element = element; self.info = info

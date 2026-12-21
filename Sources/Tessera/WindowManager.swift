@@ -56,6 +56,9 @@ public final class WindowManager {
     var mouseMonitor: Any?
     var lastHoverCheck: UInt64 = 0
     var hoverRetryPending = false
+    var stats = RefreshStats()
+    var pendingBorderChecks: [WindowID: Window] = [:]
+    var borderCheckScheduled = false
     /// Until then, focus moving to a hidden window is macOS's doing, not the user's.
     var quietUntil = DispatchTime.now()
     var lastWorkspace: Int?
@@ -582,7 +585,12 @@ public final class WindowManager {
                 userMoved(w, resized: notification == kAXWindowResizedNotification)
                 if let borders, !w.parked {
                     if drag?.id == id { borders.hide(id) }
-                    else if let f = AX.frame(w.element) { w.actual = f; borders.move(id, to: f) }
+                    else if DispatchTime.now().uptimeNanoseconds - w.wroteAt < 300_000_000,
+                            NSEvent.pressedMouseButtons == 0 {
+                        // Most likely the echo of our own write. Apps may still settle on a
+                        // slightly different size, so check once, later, off the main thread.
+                        checkBorderSoon(w)
+                    } else if let f = AX.frame(w.element) { w.actual = f; borders.move(id, to: f) }
                 }
             default: break
             }
@@ -645,9 +653,15 @@ public final class WindowManager {
 
     /// Bring the screen in line with the model now.
     public func refresh() {
-        let t0 = debug ? DispatchTime.now() : nil
+        let t0 = DispatchTime.now()
         let plan = state.plan()
-        let writes = apply(plan)
+        let t1 = DispatchTime.now()
+        // Focus runs inside apply, in the focused app's own worker, alongside the other
+        // apps' frame writes instead of after all of them.
+        var focusTarget: Window?
+        if let id = plan.focus, id != lastFocused { focusTarget = windows[id] }
+        let writes = apply(plan, focusing: focusTarget)
+        let t2 = DispatchTime.now()
         lastPlan = plan
         if state.currentWorkspaceIndex != lastWorkspace {
             lastWorkspace = state.currentWorkspaceIndex
@@ -660,27 +674,33 @@ public final class WindowManager {
             lastRaised = plan.raise
             restacked = true
         }
-        if let id = plan.focus, id != lastFocused, let w = windows[id] {
-            focus(w)
-            lastFocused = id
-            state.recordFocus(id)
+        let t3 = DispatchTime.now()
+        if let w = focusTarget {
+            lastFocused = w.id
+            state.recordFocus(w.id)
+            if config.mouseFollowsFocus { warpPointer(to: w) }
             restacked = true
         }
+        let t4 = DispatchTime.now()
         if let borders { updateBorders(borders, plan, restacked: restacked || writes > 0) }
+        let t5 = DispatchTime.now()
         updateStatus()
         if !subscribers.isEmpty { emitStateEvents() }
         config.refreshHook?(self)
-        if let t0, writes > 0 { log("refresh: \(writes) window(s) in \(Self.ms(since: t0))") }
+        let t6 = DispatchTime.now()
+        stats.record(writes: writes, [t0, t1, t2, t3, t4, t5, t6])
+        if debug, writes > 0 { log("refresh: \(writes) window(s) in \(Self.ms(since: t0))") }
     }
 
     enum Op {
         case frame(Rect)
         case park(x: Double, y: Double, saveFrame: Bool)
         case restore(Rect?)
+        case focus(frontmost: Bool)
     }
 
     /// Apply a plan, writing only what changed. Returns the number of windows touched.
-    func apply(_ plan: Plan<WindowID>) -> Int {
+    func apply(_ plan: Plan<WindowID>, focusing target: Window? = nil) -> Int {
         var work: [pid_t: [(Window, Op)]] = [:]
         for (id, r) in plan.place {
             guard let w = windows[id] else { continue }
@@ -699,7 +719,13 @@ public final class WindowManager {
             guard let w = windows[id], w.parked else { continue }
             work[w.pid, default: []].append((w, .restore(w.floatingFrame)))
         }
+        // Last in its app's queue: after the window has moved into place.
+        if let t = target {
+            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier != t.pid
+            work[t.pid, default: []].append((t, .focus(frontmost: front)))
+        }
         guard !work.isEmpty else { return 0 }
+        let corner = Self.parkingCorner(state.screens)
 
         // Resolve everything workers need up front: they touch no shared mutable state.
         let jobs: [(app: AXUIElement, ops: [(Window, Op)])] = work.compactMap { pid, ops in
@@ -722,8 +748,19 @@ public final class WindowManager {
                     for (k, (w, op)) in ops.enumerated() {
                         switch op {
                         case .frame(let r):
-                            Self.setFrame(w, r, from: w.parked ? nil : w.frame, screens: screens)
-                            if readBack { out[offsets[i] + k] = AX.frame(w.element) }
+                            // A parked window kept its size: it sits in the corner at its old size,
+                            // so coming back is usually a single position write.
+                            let from = w.parked ? w.frame.map { Rect(x: corner.x, y: corner.y, w: $0.w, h: $0.h) } : w.frame
+                            let sized = Self.setFrame(w, r, from: from, screens: screens)
+                            if readBack {
+                                // Only a size write can be rounded by the app; a move cannot.
+                                if !sized, let a = w.actual { out[offsets[i] + k] = Rect(x: r.x, y: r.y, w: a.w, h: a.h) }
+                                else { out[offsets[i] + k] = AX.frame(w.element) }
+                            }
+                        case .focus(let frontmost):
+                            AX.set(w.element, kAXMainAttribute, kCFBooleanTrue)
+                            AX.raise(w.element)
+                            if frontmost { AX.set(appElement, kAXFrontmostAttribute, kCFBooleanTrue) }
                         case .park(let x, let y, let saveFrame):
                             if saveFrame { out[offsets[i] + k] = AX.frame(w.element) }
                             AX.setPosition(w.element, x: x, y: y)
@@ -736,26 +773,30 @@ public final class WindowManager {
             if jobs.count == 1 { run(0) } else { DispatchQueue.concurrentPerform(iterations: jobs.count, execute: run) }
         }
 
+        let now = DispatchTime.now().uptimeNanoseconds
         for (i, (_, ops)) in jobs.enumerated() {
             for (k, (w, op)) in ops.enumerated() {
                 switch op {
-                case .frame(let r): w.frame = r; w.parked = false; w.actual = saved[offsets[i] + k]
+                case .frame(let r): w.frame = r; w.parked = false; w.actual = saved[offsets[i] + k]; w.wroteAt = now
                 case .park: w.parked = true; if let f = saved[offsets[i] + k] { w.floatingFrame = f }
                 case .restore: w.parked = false
+                case .focus: break
                 }
             }
         }
-        return total
+        return target == nil ? total : total - 1
     }
 
     /// Write a frame with the fewest AX calls: position-only or size-only when possible.
-    static func setFrame(_ w: Window, _ r: Rect, from old: Rect?, screens: [Screen]) {
+    /// Returns whether the size was written.
+    @discardableResult
+    static func setFrame(_ w: Window, _ r: Rect, from old: Rect?, screens: [Screen]) -> Bool {
         let e = w.element
         guard let old else {
-            // Unknown or parked: size first so the move is not clamped, then size again in
-            // case the destination display constrained it.
+            // Unknown: size first so the move is not clamped, then size again in case the
+            // destination display constrained it.
             AX.setSize(e, w: r.w, h: r.h); AX.setPosition(e, x: r.x, y: r.y); AX.setSize(e, w: r.w, h: r.h)
-            return
+            return true
         }
         let moved = abs(old.x - r.x) > 1 || abs(old.y - r.y) > 1
         let resized = abs(old.w - r.w) > 1 || abs(old.h - r.h) > 1
@@ -770,6 +811,7 @@ public final class WindowManager {
         } else if resized {
             AX.setSize(e, w: r.w, h: r.h)
         }
+        return resized
     }
 
     func focus(_ w: Window) {
@@ -779,6 +821,30 @@ public final class WindowManager {
             AX.set(app.element, kAXFrontmostAttribute, kCFBooleanTrue)
         }
         if config.mouseFollowsFocus { warpPointer(to: w) }
+    }
+
+    /// Re-read these windows' frames in one batch, off the main thread, and fix any border
+    /// that is off. Coalesces the burst of notifications a relayout produces.
+    func checkBorderSoon(_ w: Window) {
+        pendingBorderChecks[w.id] = w
+        guard !borderCheckScheduled else { return }
+        borderCheckScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self else { return }
+            borderCheckScheduled = false
+            let batch = Array(pendingBorderChecks.values)
+            pendingBorderChecks.removeAll()
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let frames = batch.map { AX.frame($0.element) }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, let borders else { return }
+                    for (w, f) in zip(batch, frames) {
+                        guard let f, windows[w.id] === w, !w.parked, drag?.id != w.id else { continue }
+                        if !(w.actual?.approximatelyEquals(f) ?? false) { w.actual = f; borders.move(w.id, to: f) }
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - Focus follows mouse
@@ -1049,6 +1115,40 @@ private enum Refcon {
 
 private let axCallback: AXObserverCallback = { _, element, notification, refcon in
     WindowManager.current?.handle(element, notification as String, refcon)
+}
+
+/// Timings of recent refreshes, per phase, for `tessera stats`. Costs a few clock reads.
+struct RefreshStats {
+    static let phases = ["plan", "apply+focus", "raise", "pointer", "borders", "rest", "total"]
+    private var samples: [[Double]] = []   // ms per phase, last 256 refreshes that did work
+    private(set) var refreshes = 0
+    private(set) var idle = 0               // refreshes that wrote nothing and changed no focus
+
+    mutating func record(writes: Int, _ t: [DispatchTime]) {
+        refreshes += 1
+        var ms = (1..<t.count).map { Double(t[$0].uptimeNanoseconds - t[$0 - 1].uptimeNanoseconds) / 1e6 }
+        ms.append(Double(t.last!.uptimeNanoseconds - t[0].uptimeNanoseconds) / 1e6)
+        if writes == 0 && ms[2] + ms[3] < 0.05 { idle += 1; return }
+        var row = ms; row.append(Double(writes))
+        samples.append(row)
+        if samples.count > 256 { samples.removeFirst() }
+    }
+
+    mutating func reset() { samples = []; refreshes = 0; idle = 0 }
+
+    var json: [String: Any] {
+        func pct(_ xs: [Double], _ p: Double) -> Double {
+            guard !xs.isEmpty else { return 0 }
+            let s = xs.sorted(); return (s[min(s.count - 1, Int(Double(s.count - 1) * p))] * 1000).rounded() / 1000
+        }
+        var phases: [String: Any] = [:]
+        for (i, name) in Self.phases.enumerated() {
+            let xs = samples.map { $0[i] }
+            phases[name] = ["p50_ms": pct(xs, 0.5), "p95_ms": pct(xs, 0.95), "max_ms": pct(xs, 1)]
+        }
+        return ["refreshes": refreshes, "idle": idle, "measured": samples.count,
+                "windows_written": samples.reduce(0) { $0 + Int($1.last!) }, "phases": phases]
+    }
 }
 
 /// Rebuilds the status menu each time it opens, so it is always current and costs
