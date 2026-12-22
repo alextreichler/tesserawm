@@ -891,7 +891,7 @@ public final class WindowManager {
             return
         }
         lastHoverCheck = now
-        guard Self.topWindow(atX: x, y) == id else { return }
+        guard hoverMayFocus(id, atX: x, y) else { return }
         state.noteFocused(id)
         // Focusing raises the window; keep floating windows above the tiled ones.
         if !state.isFloating(id), !lastPlan.showFloating.isEmpty { lastRaised = [] }
@@ -910,22 +910,54 @@ public final class WindowManager {
         return nil
     }
 
-    /// The topmost ordinary window at a point, ignoring Tessera's own (borders are
-    /// click-through windows that cover their window). nil if something above the
-    /// normal window level (a menu, panel or overlay) is there.
-    static func topWindow(atX x: Double, _ y: Double) -> WindowID? {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return nil }
-        let me = Int(getpid())
-        for w in list {
+    /// Is this window really what is under the pointer, and can it take focus without
+    /// burying a dialog, System Settings or another floating window?
+    ///
+    /// Focusing a window activates its app, which brings the app's windows forward, and
+    /// macOS ignores AXRaise for apps in the background: whatever gets covered cannot be
+    /// lifted back. So hovering leaves such windows alone; a click or a key still goes there.
+    func hoverMayFocus(_ id: WindowID, atX x: Double, _ y: Double) -> Bool {
+        guard let target = windows[id],
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return false }
+        let me = getpid()
+        let floating = state.isFloating(id)
+        let tiles = Set(lastPlan.place.map(\.0).filter { !state.isFloating($0) })
+        let appInFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid
+        let corner = Self.parkingCorner(state.screens)
+        // Parked on a hidden workspace. A dialog drawn in a window with another ID (see
+        // below) is recognised by its app having a parked window and by where it sits.
+        func parked(_ wid: WindowID, _ pid: pid_t, _ r: Rect) -> Bool {
+            if let w = windows[wid] { return w.parked }
+            return r.contains(x: corner.x, y: corner.y)
+                && (apps[pid]?.windows.contains { windows[$0]?.parked ?? false } ?? false)
+        }
+        var stack: [HoverStack.Entry] = []
+        var foundTop = false
+        for w in list { // front to back
             guard let b = w[kCGWindowBounds as String] as? [String: Double],
                   let bx = b["X"], let by = b["Y"], let bw = b["Width"], let bh = b["Height"],
-                  x >= bx, x < bx + bw, y >= by, y < by + bh else { continue }
-            if (w[kCGWindowOwnerPID as String] as? Int) == me { continue }
+                  let n = w[kCGWindowNumber as String] as? Int,
+                  let pid = (w[kCGWindowOwnerPID as String] as? Int).map({ pid_t($0) }), pid != me else { continue }
             if let a = w[kCGWindowAlpha as String] as? Double, a <= 0 { continue }
-            guard (w[kCGWindowLayer as String] as? Int) == 0 else { return nil }
-            return (w[kCGWindowNumber as String] as? Int).map { WindowID($0) }
+            let wid = WindowID(n), r = Rect(x: bx, y: by, w: bw, h: bh)
+            let normal = (w[kCGWindowLayer as String] as? Int) == 0
+            if !foundTop, r.contains(x: x, y: y) {
+                // A menu, panel or overlay is in the way, or another window is. macOS draws
+                // some dialogs in a window with another ID than the one Accessibility
+                // reports (Finder's "Empty Trash?"), so for those the app has to do.
+                guard normal, wid == id || (floating && pid == target.pid && !tiles.contains(wid)) else { return false }
+                foundTop = true
+                if floating { return true }
+            }
+            guard normal else { continue }
+            if wid == id || (pid == target.pid && !appInFront && tiles.contains(wid)) {
+                stack.append(.init(r, .comesForward))
+            } else if pid != target.pid, !tiles.contains(wid), bw >= 100, bh >= 60, !parked(wid, pid, r) {
+                // Floating, or not managed at all, like a password prompt.
+                stack.append(.init(r, .keepOnTop))
+            }
         }
-        return nil
+        return foundTop && !HoverStack.wouldBury(stack)
     }
 
     // MARK: - Borders

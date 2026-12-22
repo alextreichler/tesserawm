@@ -245,7 +245,7 @@ rearrange Spaces based on most recent use".
 ## Known limitations
 
 - Native fullscreen windows are left alone, since they live on their own Space.
-- `focus-follows-mouse` focuses a window when the pointer is over it, but only if it is really the topmost thing there (not under a menu, popup or Alfred), and never mid-drag. `mouse-follows-focus` works the other way round: it moves the pointer to the window you focus with the keyboard.
+- `focus-follows-mouse` focuses a window when the pointer is over it, but only if it is really the topmost thing there (not under a menu, popup or Alfred), and never mid-drag. Nor does it focus a window when that would bury a dialog, System Settings or another floating window lying over it: macOS cannot put those back on top, so they stay until you close them or click the window behind. `mouse-follows-focus` works the other way round: it moves the pointer to the window you focus with the keyboard.
 - Resizing a tiled window with the mouse keeps the new size and refits its neighbours, but
   only along the axis the layout can change (width in columns, height in rows).
 - Key codes assume an ANSI layout for the punctuation keys.
