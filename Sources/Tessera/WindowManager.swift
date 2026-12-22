@@ -558,7 +558,12 @@ public final class WindowManager {
         guard let f = w.actual ?? w.frame ?? AX.frame(w.element) else { return }
         let m = NSEvent.mouseLocation
         if f.contains(x: m.x, y: Self.primaryHeight - m.y) { return }
-        CGWarpMouseCursorPosition(CGPoint(x: f.midX, y: f.midY))
+        let p = CGPoint(x: f.midX, y: f.midY)
+        CGWarpMouseCursorPosition(p)
+        // A warp sends no event, so apps never see the pointer leave: hover states and
+        // tooltips (a menu bar icon's, say) stay up, frozen. Tell them it moved.
+        CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?
+            .post(tap: .cghidEventTap)
     }
 
     // MARK: - AX events
