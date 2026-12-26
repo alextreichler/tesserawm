@@ -493,7 +493,8 @@ public final class WindowManager {
         app.windows.insert(id)
         if floating { w.frame = AX.frame(e) }
 
-        if AX.bool(e, kAXMinimizedAttribute) {
+        // Nothing to show yet; it joins its workspace when it's unminimized or its app is unhidden.
+        if app.running.isHidden || AX.bool(e, kAXMinimizedAttribute) {
             dormant[id] = tag ?? state.currentTag
             return
         }
