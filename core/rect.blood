@@ -1,0 +1,90 @@
+/// Rectangles in global top-left-origin coordinates (the Accessibility API's space).
+namespace tessera.core
+
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+pub fn Rect.new(x: f64, y: f64, w: f64, h: f64) -> Rect { Rect { x, y, w, h } }
+
+pub fn Rect.max_x(r: Rect) -> f64 { r.x + r.w }
+pub fn Rect.max_y(r: Rect) -> f64 { r.y + r.h }
+pub fn Rect.mid_x(r: Rect) -> f64 { r.x + r.w / 2.0 }
+pub fn Rect.mid_y(r: Rect) -> f64 { r.y + r.h / 2.0 }
+
+/// Shrinks by `n` on every side, never below 1x1.
+pub fn Rect.inset(r: Rect, n: f64) -> Rect {
+    Rect { x: r.x + n, y: r.y + n, w: std.f64.max(1.0, r.w - 2.0 * n), h: std.f64.max(1.0, r.h - 2.0 * n) }
+}
+
+/// Splits at `ratio` of the width into (left, right).
+pub fn Rect.split_x(r: Rect, ratio: f64) -> (Rect, Rect) {
+    let lw = std.f64.round(r.w * ratio)
+    (Rect { w: lw, ..r }, Rect { x: r.x + lw, w: r.w - lw, ..r })
+}
+
+/// Splits at `ratio` of the height into (top, bottom).
+pub fn Rect.split_y(r: Rect, ratio: f64) -> (Rect, Rect) {
+    let th = std.f64.round(r.h * ratio)
+    (Rect { h: th, ..r }, Rect { y: r.y + th, h: r.h - th, ..r })
+}
+
+/// Appends `n` equal columns; the last absorbs the rounding remainder.
+pub fn Rect.columns_into(r: Rect, n: u64, mut out: Vec<Rect>) {
+    if n == 0 { return }
+    let step = std.f64.floor(r.w / n.to_f64())
+    for i in 0..n {
+        let left = r.x + i.to_f64() * step
+        out.push(Rect { x: left, w: if i == n - 1 { r.max_x() - left } else { step }, ..r })
+    }
+}
+
+/// Appends `n` equal rows; the last absorbs the rounding remainder.
+pub fn Rect.rows_into(r: Rect, n: u64, mut out: Vec<Rect>) {
+    if n == 0 { return }
+    let step = std.f64.floor(r.h / n.to_f64())
+    for i in 0..n {
+        let top = r.y + i.to_f64() * step
+        out.push(Rect { y: top, h: if i == n - 1 { r.max_y() - top } else { step }, ..r })
+    }
+}
+
+priv fn total(weights: Vec<f64>) -> f64 {
+    let sum = 0.0
+    for w in weights { sum += w }
+    sum
+}
+
+/// Columns sized by relative weights; the last absorbs the remainder.
+pub fn Rect.weighted_columns_into(r: Rect, weights: Vec<f64>, mut out: Vec<Rect>) {
+    let sum = total(weights)
+    if sum <= 0.0 { return r.columns_into(weights.len(), mut out) }
+    let left = r.x
+    for i in 0..weights.len() {
+        let width = if i + 1 == weights.len() { r.max_x() - left } else { std.f64.floor(r.w * weights[i] / sum) }
+        out.push(Rect { x: left, w: width, ..r })
+        left += width
+    }
+}
+
+/// Rows sized by relative weights; the last absorbs the remainder.
+pub fn Rect.weighted_rows_into(r: Rect, weights: Vec<f64>, mut out: Vec<Rect>) {
+    let sum = total(weights)
+    if sum <= 0.0 { return r.rows_into(weights.len(), mut out) }
+    let top = r.y
+    for i in 0..weights.len() {
+        let height = if i + 1 == weights.len() { r.max_y() - top } else { std.f64.floor(r.h * weights[i] / sum) }
+        out.push(Rect { y: top, h: height, ..r })
+        top += height
+    }
+}
+
+pub fn Rect.contains(r: Rect, x: f64, y: f64) -> bool {
+    x >= r.x && x < r.max_x() && y >= r.y && y < r.max_y()
+}
+
+priv fn near(a: f64, b: f64) -> bool { (a - b).abs() <= 1.0 }
+
+/// The Accessibility API rounds frames, so differences up to a pixel count as equal.
+pub fn Rect.is_near(a: Rect, b: Rect) -> bool {
+    near(a.x, b.x) && near(a.y, b.y) && near(a.w, b.w) && near(a.h, b.h)
+}

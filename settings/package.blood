@@ -1,0 +1,14 @@
+/// `tessera-settings`: the settings window. A program of its own, so that the window manager
+/// doesn't carry a user interface around all day. It only edits the config file.
+Package {
+    name: "tessera.settings"
+    src: "."
+    entry: "tessera.settings.main"
+    deps: [
+        Dep { name: "tessera.core" }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

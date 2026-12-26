@@ -1,19 +1,32 @@
+BLOOD  ?= $(HOME)/.blood/bin/blood
 PREFIX ?= $(HOME)/Applications
 APP    := $(PREFIX)/TesseraWM.app
 AGENT  := $(HOME)/Library/LaunchAgents/dev.tessera.wm.plist
 
-.PHONY: build test bench install link run restart debug autostart autostart-status unautostart clean
+.PHONY: build check test bench app install link run restart autostart autostart-status unautostart clean
 
 build:
-	swift build -c release --product tessera
+	mkdir -p build
+	$(BLOOD) build tessera.main --release -o build/tessera
+	$(BLOOD) build tessera.settings.main --release -o build/tessera-settings
+
+check:
+	$(BLOOD) check
 
 test:
-	swift test
+	$(BLOOD) test
 
 bench:
-	swift run -c release tessera-bench
+	mkdir -p build
+	$(BLOOD) build tessera.bench.main --release -o build/tessera-bench
+	./build/tessera-bench
 
-install:
+# build/TesseraWM.app, without installing it.
+app: build
+	sh ./scripts/bundle.sh build
+
+install: build
+	mkdir -p "$(PREFIX)"
 	sh ./scripts/bundle.sh "$(PREFIX)"
 
 # Put the `tessera` CLI on your PATH (same binary as the app).
@@ -28,10 +41,6 @@ run: install
 
 restart: install
 	-pkill -x tessera; sleep 0.3; open "$(APP)"
-
-# Run in the foreground with per-keypress / per-refresh timings on stderr.
-debug: install
-	-pkill -x tessera; TESSERA_DEBUG=1 "$(APP)/Contents/MacOS/tessera" start
 
 LOG := $(HOME)/Library/Logs/Tessera.log
 
@@ -64,4 +73,4 @@ unautostart:
 	rm -f "$(AGENT)"
 
 clean:
-	swift package clean
+	rm -f build/tessera build/tessera-settings build/tessera-bench

@@ -1,3 +1,4 @@
+.blood/
 .build/
-.swiftpm/
-*.xcodeproj
+build/
+*.o

@@ -1,0 +1,129 @@
+/// Every command: the one source for `help`, `commands --json` and the guide for agents.
+namespace tessera.core
+
+pub struct CommandSpec { pub name: str, pub usage: str, pub summary: str, pub takes_window: bool }
+
+pub fn command_specs() -> Vec<CommandSpec> {
+    [
+        CommandSpec {
+            name: "focus"
+            usage: "focus up|down|left|right|back|main|<window-id>"
+            summary: "Move focus: back to the window you were in before (any workspace), up/down through the workspace's window order, left/right to the nearest window on screen (or the next screen), or to any window by id (switching workspace if needed)."
+            takes_window: false
+        },
+        CommandSpec {
+            name: "swap"
+            usage: "swap up|down|left|right|<window-id>"
+            summary: "Swap the focused (or --window) window with its neighbour in order (up/down), on screen (left/right; moves it to the next screen at the edge), or with another window, even across workspaces."
+            takes_window: true
+        },
+        CommandSpec {
+            name: "promote"
+            usage: "promote"
+            summary: "Swap the focused window into the main position."
+            takes_window: false
+        },
+        CommandSpec {
+            name: "rotate"
+            usage: "rotate up|down"
+            summary: "Rotate every window in the workspace one position, keeping focus."
+            takes_window: false
+        },
+        CommandSpec {
+            name: "workspace"
+            usage: "workspace <tag>|next|prev|back"
+            summary: "Show a workspace on the focused screen (focuses the other screen if it is already visible there)."
+            takes_window: false
+        },
+        CommandSpec {
+            name: "move-to-workspace"
+            usage: "move-to-workspace <tag> [--follow]"
+            summary: "Move the focused (or --window) window to a workspace; --follow switches there too."
+            takes_window: true
+        },
+        CommandSpec {
+            name: "screen"
+            usage: "screen next|prev|<n>"
+            summary: "Focus a screen (n starts at 1, ordered left to right)."
+            takes_window: false
+        },
+        CommandSpec {
+            name: "move-to-screen"
+            usage: "move-to-screen next|prev|<n> [--follow]"
+            summary: "Move the focused (or --window) window to the workspace shown on another screen."
+            takes_window: true
+        },
+        CommandSpec {
+            name: "layout"
+            usage: "layout next|prev|<name>|rotate|mirror"
+            summary: "Change the current workspace's layout. Names: columns, rows, main-left, main-right, main-top, main-bottom, monocle, grid, centered."
+            takes_window: false
+        },
+        CommandSpec {
+            name: "resize"
+            usage: "resize grow|shrink|reset"
+            summary: "Make the focused window wider/taller or smaller, in any tiled layout. `reset` goes back to even sizes."
+            takes_window: false
+        },
+        CommandSpec {
+            name: "main"
+            usage: "main grow|shrink|more|fewer"
+            summary: "Resize the main area, or change how many windows it holds."
+            takes_window: false
+        },
+        CommandSpec {
+            name: "float"
+            usage: "float toggle|on|off"
+            summary: "Float or tile the focused (or --window) window."
+            takes_window: true
+        },
+        CommandSpec {
+            name: "order"
+            usage: "order <window-id>..."
+            summary: "Reorder the current workspace: the listed windows first, in that order (first = main)."
+            takes_window: false
+        },
+        CommandSpec {
+            name: "scratchpad"
+            usage: "scratchpad <name>|claim <name>|release"
+            summary: "Toggle a scratchpad from [scratchpads.<name>]: show it centred on the current workspace, or hide it if it is focused. Launches its command the first time. `claim` makes the focused (or --window) window play it; `release` turns it back into a normal window."
+            takes_window: true
+        },
+        CommandSpec {
+            name: "close"
+            usage: "close"
+            summary: "Close the focused (or --window) window, as if its close button was clicked."
+            takes_window: true
+        },
+        CommandSpec {
+            name: "exec"
+            usage: "exec [--wait] <shell command...>"
+            summary: "Run a shell command. With --wait (CLI only) reply with the next new window, within 10s."
+            takes_window: false
+        },
+        CommandSpec {
+            name: "reload"
+            usage: "reload"
+            summary: "Reload the config file."
+            takes_window: false
+        },
+        CommandSpec {
+            name: "retile"
+            usage: "retile"
+            summary: "Rescan all apps for windows and re-apply every frame."
+            takes_window: false
+        },
+        CommandSpec {
+            name: "quit"
+            usage: "quit"
+            summary: "Quit Tessera, bringing every hidden window back on screen."
+            takes_window: false
+        },
+        CommandSpec {
+            name: "none"
+            usage: "none"
+            summary: "Do nothing (use in [keys] to unbind a default)."
+            takes_window: false
+        },
+    ]
+}

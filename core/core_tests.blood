@@ -1,0 +1,314 @@
+/// The Swift version's model tests, ported, plus properties over generated input.
+namespace tessera.core
+
+priv fn screen() -> Rect { Rect.new(0.0, 0.0, 1000.0, 600.0) }
+priv fn lay(id: str, t: Tiler) -> Layout { Layout { id: id.clone(), tiler: t.clone() } }
+priv fn main_left(ratio: f64) -> Tiler { Tiler.main(.Left, 1, ratio) }
+
+priv fn stack_of(items: Vec<u32>, focus: u64) -> Stack {
+    let .Some(s) = Stack.from_items(items.clone(), focus) else { return Stack.of(0) }
+    s
+}
+
+priv fn model(screens: u64, t: Tiler) -> StackSet {
+    let ds: Vec<Display> = []
+    for i in 0..screens { ds.push(Display { area: Rect.new(i.to_f64() * 1000.0, 0.0, 1000.0, 600.0) }) }
+    StackSet.new(["1", "2", "3", "4"], Layouts.new([lay("a", t), lay("mono", Tiler.Monocle)]), ds)
+}
+
+priv fn run(mut s: StackSet, text: str) -> Option<Effect> fails { Invalid } { s.apply(Invocation.parse(text)?)? }
+priv fn refused(mut s: StackSet, text: str) -> bool { (try run(mut s, text)).is_err() }
+priv fn bad(text: str) -> bool { (try Invocation.parse(text)).is_err() }
+
+priv fn rect_of(s: StackSet, w: u32) -> Rect {
+    for p in s.plan().place { if p.id == w { return p.rect } }
+    Rect.new(-1.0, -1.0, 0.0, 0.0)
+}
+
+priv fn tiles(rs: Vec<Rect>, a: Rect) -> bool {
+    for i in 0..rs.len() {
+        let r = rs[i]
+        if r.x < a.x || r.y < a.y || r.max_x() > a.max_x() || r.max_y() > a.max_y() { return false }
+        for j in i + 1..rs.len() {
+            let o = rs[j]
+            if r.x < o.max_x() && o.x < r.max_x() && r.y < o.max_y() && o.y < r.max_y() { return false }
+        }
+    }
+    true
+}
+
+test "stack: focus wraps, swaps keep focus, removal moves it down then up" {
+    let s = stack_of([1, 2, 3], 0)
+    s.move_focus(.Up)
+    assert s.focused() == 3
+    s.move_focus(.Down)
+    assert s.focused() == 1
+    s.swap(.Down)
+    s.swap(.Down)
+    assert s.items().to_vec() == [2, 3, 1]
+    s.swap(.Down)
+    assert s.items().to_vec() == [1, 2, 3] && s.focused() == 1
+    s.swap(.Up)
+    assert s.items().to_vec() == [2, 3, 1] && s.focused() == 1
+    let t = stack_of([1, 2], 0)
+    t.insert(9)
+    assert t.items().to_vec() == [9, 1, 2] && t.focused() == 9
+    assert t.remove(9) && t.focused() == 1
+    let u = stack_of([1, 2], 1)
+    assert u.remove(2) && u.focused() == 1
+    assert !u.remove(1)
+}
+
+test "stack: promote and rotate" {
+    let s = stack_of([1, 2, 3], 2)
+    s.promote()
+    assert s.items().to_vec() == [3, 2, 1] && s.focused() == 3
+    s.promote()
+    assert s.items().to_vec() == [2, 3, 1] && s.focused() == 2
+    s.rotate(.Down)
+    assert s.items().to_vec() == [1, 2, 3] && s.focused() == 2
+    s.rotate(.Up)
+    assert s.items().to_vec() == [2, 3, 1] && s.focused() == 2
+}
+
+test "main and stack places and messages" {
+    let t = main_left(0.6)
+    assert t.arrange(0, screen()).is_empty()
+    assert t.arrange(1, screen()) == [screen()]
+    assert t.arrange(3, screen()) == [Rect.new(0.0, 0.0, 600.0, 600.0), Rect.new(600.0, 0.0, 400.0, 300.0), Rect.new(600.0, 300.0, 400.0, 300.0)]
+    t.handle(.Mirror)
+    let r = t.arrange(3, screen())
+    assert r[0].x > r[2].x
+    for _ in 0..5 { t.handle(.DecMain) }
+    assert tiles(t.arrange(4, screen()), screen())
+}
+
+test "every layout tiles exactly" {
+    for n in 1u64..=12 {
+        for name in layout_names() {
+            if name == "monocle" { continue }
+            let .Some(t) = Tiler.named(name, 1, 0.6) else { continue }
+            let rs = t.arrange(n, screen())
+            assert rs.len() == n && tiles(rs, screen())
+            let area = 0.0
+            for r in rs { area += r.w * r.h }
+            assert area == 600000.0
+            let gapped = Layout { id: "g", tiler: t.clone(), outer: 8.0, inner: 8.0 }
+            assert tiles(gapped.arrange(n, screen()), screen())
+        }
+    }
+}
+
+test "gaps are exact" {
+    let l = Layout { id: "g", tiler: main_left(0.5), outer: 10.0, inner: 4.0 }
+    assert l.arrange(2, screen()) == [Rect.new(10.0, 10.0, 488.0, 580.0), Rect.new(502.0, 10.0, 488.0, 580.0)]
+}
+
+test "weights never fall below a third" {
+    let ws: Vec<f64> = []
+    for _ in 0..50 { resize_weights(mut ws, .Resize { index: 0, count: 3, grow: true }) }
+    assert ws[1] >= 0.333333 && ws[2] >= 0.333333 && (total(ws) - 3.0).abs() < 0.000001
+}
+
+test "workspaces hide and show" {
+    let s = model(1, main_left(0.6))
+    s.insert(1, .None, false)
+    s.focus_tag("2")
+    s.insert(2, .None, false)
+    assert s.plan().hide == [1] && s.plan().place.len() == 1
+    s.focus_previous_tag()
+    assert s.current().tag == "1" && s.plan().hide == [2] && s.plan().focus == .Some(1)
+    s.note_focused(2)
+    assert s.current().tag == "1"
+}
+
+test "screens keep workspaces as displays come and go" {
+    let s = model(2, main_left(0.6))
+    s.focus_tag("2")
+    assert s.focused_screen == 1
+    s.set_screens([Display { area: screen() }])
+    assert s.screens.len() == 1 && s.focused_screen == 0
+    s.set_screens([Display { area: screen() }, Display { area: Rect.new(1000.0, 0.0, 800.0, 600.0) }])
+    assert s.screens[0].workspace != s.screens[1].workspace
+}
+
+test "floating windows are raised, not tiled" {
+    let s = model(1, main_left(0.6))
+    s.insert(1, .None, false)
+    s.insert(2, .None, true)
+    assert s.plan().place == [Placement { id: 1, rect: screen() }]
+    assert s.plan().floating == [2] && s.plan().raise == [2]
+    run(mut s, "layout next")?
+    run(mut s, "focus down")?
+    assert s.plan().raise == [1, 2]
+}
+
+test "swap across screens" {
+    let s = model(2, main_left(0.6))
+    s.insert(1, .None, false)
+    s.insert(2, .None, false)
+    s.focus_screen(1)
+    s.insert(3, .None, false)
+    s.swap(1, 2)
+    assert s.workspaces[0].windows() == [1, 2] && s.focused() == .Some(1)
+    s.swap(1, 3)
+    assert s.workspaces[0].windows() == [3, 2] && s.workspaces[1].windows() == [1] && s.focused_screen == 1
+}
+
+test "chords" {
+    let k = Chord.parse("A-S-j")?
+    assert k.mods == OPTION | SHIFT && k.code == 0x26
+    assert Chord.parse("ctrl-cmd-Return")?.mods == CONTROL | CMD
+    assert Chord.parse("A--")?.key == "minus"
+    assert (try Chord.parse("A-nope")).is_err() && (try Chord.parse("X-j")).is_err()
+}
+
+test "commands parse" {
+    assert Invocation.parse("focus 1234")?.command == .FocusWindow { id: 1234 }
+    assert Invocation.parse("move-to-workspace 3 --follow")?.command == .MoveToWorkspace { tag: "3", follow: true }
+    assert Invocation.from_args(["float", "on", "--window", "42"])? == Invocation { command: .Float { to: .On }, window: .Some(42) }
+    assert Invocation.parse("exec open -a 'Visual Studio Code'")?.command == .Exec { command: "open -a 'Visual Studio Code'", wait: false }
+    assert Invocation.from_args(["exec", "--wait", "open", "-na", "Safari"])?.command == .Exec { command: "open -na Safari", wait: true }
+    assert bad("focus sideways") && bad("frobnicate") && bad("promote --window 3") && bad("screen 0") && bad("scratchpad") && bad("")
+}
+
+test "commands change the model, or leave it alone" {
+    let s = model(1, main_left(0.6))
+    for w in [10u32, 11, 12] { s.insert(w, .None, false) }
+    run(mut s, "order 10 12")?
+    assert s.current().windows() == [10, 12, 11]
+    run(mut s, "move-to-workspace 2 --window 10")?
+    assert s.tag_of(10) == .Some("2") && s.current().tag == "1"
+    assert run(mut s, "close")? == .Some(Effect.Close { id: 12 })
+    assert refused(mut s, "workspace 7") && refused(mut s, "float on --window 999") && refused(mut s, "layout nope")
+    assert s.current().windows() == [12, 11]
+}
+
+test "focus and swap by direction" {
+    let s = model(2, main_left(0.6))
+    for w in [3u32, 2, 1] { s.insert(w, .None, false) }
+    run(mut s, "focus right")?
+    assert s.focused() == .Some(2)
+    run(mut s, "focus left")?
+    assert s.focused() == .Some(1)
+    run(mut s, "swap right")?
+    run(mut s, "swap right")?
+    assert s.tag_of(1) == .Some("2") && s.focused_screen == 1
+    run(mut s, "focus left")?
+    assert s.focused_screen == 0
+}
+
+test "resizing by key and by mouse" {
+    let s = model(1, Tiler.Columns { weights: [] })
+    for w in [3u32, 2, 1] { s.insert(w, .None, false) }
+    run(mut s, "focus down")?
+    run(mut s, "resize grow")?
+    assert rect_of(s, 2).w > 334.0 && rect_of(s, 1).w + rect_of(s, 2).w + rect_of(s, 3).w == 1000.0
+    run(mut s, "resize reset")?
+    assert rect_of(s, 2).w == 333.0
+    let _ = s.remove(3)
+    s.resized(1, 600.0, 600.0, screen())
+    assert rect_of(s, 1).w == 600.0 && rect_of(s, 2).w == 400.0
+    run(mut s, "float on --window 2")?
+    s.focus_window(2)
+    assert refused(mut s, "resize grow")
+}
+
+test "focus back crosses workspaces" {
+    let s = model(1, main_left(0.6))
+    s.insert(1, .Some("1"), false)
+    s.insert(3, .Some("2"), false)
+    s.record_focus(1)
+    s.record_focus(3)
+    s.focus_window(3)
+    run(mut s, "focus back")?
+    assert s.focused() == .Some(1) && s.current().tag == "1"
+}
+
+test "a lone window is narrow on external displays only" {
+    let s = StackSet.new(["1", "2"], Settings.defaults().layouts(), [Display { area: Rect.new(0.0, 0.0, 1000.0, 800.0), builtin: true }, Display { area: Rect.new(1000.0, 0.0, 2000.0, 1000.0) }])
+    s.single_width = 0.7
+    s.insert(1, .Some("1"), false)
+    s.insert(2, .Some("2"), false)
+    assert rect_of(s, 1) == Rect.new(8.0, 8.0, 984.0, 784.0) && rect_of(s, 2) == Rect.new(1300.0, 8.0, 1400.0, 984.0)
+    s.single_on_builtin = true
+    assert rect_of(s, 1).w == 700.0
+}
+
+priv fn with_pad() -> StackSet {
+    let s = model(1, main_left(0.6))
+    let sizes: Map<str, PadSize> = Map.new()
+    sizes.insert("term", PadSize.new(0.5, 0.5))
+    s.define_pads(move sizes)
+    s
+}
+
+test "scratchpads hide, show and follow you, and stay scratchpads" {
+    let s = with_pad()
+    assert run(mut s, "scratchpad term")? == .Some(Effect.LaunchPad { name: "term" })
+    assert refused(mut s, "scratchpad nope")
+    s.insert(1, .None, false)
+    s.insert(9, .None, false)
+    s.claim_pad("term", 9)
+    assert rect_of(s, 9) == Rect.new(250.0, 150.0, 500.0, 300.0)
+    run(mut s, "scratchpad term")?
+    assert s.stashed.contains(9) && s.plan().hide.contains(9) && s.focused() == .Some(1)
+    run(mut s, "workspace 2")?
+    run(mut s, "scratchpad term")?
+    assert s.tag_of(9) == .Some("2") && s.focused() == .Some(9)
+    run(mut s, "workspace 3")?
+    run(mut s, "scratchpad term")?
+    assert s.tag_of(9) == .Some("3")
+    // The Swift version forgets the claim here, because moving a window removes it first.
+    assert s.pad_of(9) == .Some("term")
+    s.define_pads(Map.new())
+    assert s.is_floating(9) && s.pad_of(9).is_none()
+}
+
+test "hovering never buries a dialog" {
+    let win = Layer { rect: Rect.new(510.0, 0.0, 500.0, 1000.0), keep_on_top: false }
+    let dialog = Layer { rect: Rect.new(600.0, 300.0, 300.0, 200.0), keep_on_top: true }
+    assert would_bury([dialog, win]) && !would_bury([win, dialog])
+}
+
+test "defaults and the template are valid" {
+    assert Settings.defaults().keys.len() == default_keys().len() - 2 + 18
+    let s = Settings.parse(template())?
+    assert s.warnings.is_empty() && s.rules.len() == 2 && !s.borders.enabled
+}
+
+test "overrides and warnings" {
+    let s = Settings.parse("mod = \"ctrl-alt\"\nterminal = \"open -na Ghostty\"\nbogus = 1\n[layout]\ncycle = [\"grid\", \"spiral\"]\n[keys]\n\"mod-j\" = \"none\"\n\"mod-b\" = \"exec $$terminal\"\n\"mod-x\" = \"explode\"\n[[rules]]\napp = \"Slack\"\nworkspace = \"9\"\n[[rules]]\nfloat = true\n")?
+    let texts = [b.chord.to_text() for b in s.keys]
+    assert !texts.contains("C-A-j") && texts.contains("C-A-b") && texts.contains("C-A-k")
+    assert s.cycle == ["grid"] && s.rules.len() == 1 && s.warnings.len() == 4
+    assert (try Settings.parse("a = 1\nb = bare\n")).is_err()
+}
+
+test "colours, borders and scratchpads parse" {
+    assert Color.parse("#f00").is_some() && Color.parse("red").is_none() && Color.parse("#12345").is_none()
+    let s = Settings.parse("[borders]\nwidth = 4\ninactive-color = \"none\"\nactive-color = \"blue\"\n[scratchpads.term]\ncommand = \"x\"\nwidth = 0.8\n[scratchpads.claim]\ncommand = \"x\"\n")?
+    assert s.borders.enabled && s.borders.width == 4.0 && s.borders.inactive.is_none() && s.borders.active == Color.parse("#7aa2f7")
+    assert s.scratchpads.len() == 1 && s.scratchpads[0].size == PadSize.new(0.8, 0.6) && s.warnings.len() == 2
+}
+
+/// Whatever commands arrive, no window is lost, duplicated, or both placed and hidden.
+test "random commands keep every window exactly once" (seed: u64, mut t: std.Tape) {
+    let cmds = ["focus up", "focus down", "swap up", "swap down", "swap left", "swap right", "promote", "rotate up", "rotate down",
+        "workspace 1", "workspace 2", "workspace next", "workspace back", "move-to-workspace 3", "move-to-workspace 2 --follow",
+        "screen next", "move-to-screen next --follow", "layout next", "resize grow", "resize shrink", "main more", "main fewer",
+        "float toggle", "scratchpad term", "scratchpad claim term", "scratchpad release", "focus back"]
+    let s = with_pad()
+    s.set_screens([Display { area: screen() }, Display { area: Rect.new(1000.0, 0.0, 1000.0, 600.0) }])
+    let n = t.pick(8).to_u32()
+    for w in 1u32..=n { s.insert(w, .None, false) }
+    for _ in 0..t.pick(60) {
+        let _ = try run(mut s, cmds[t.pick(cmds.len())])
+        let p = s.plan()
+        let seen: Vec<u32> = [x.id for x in p.place]
+        for w in p.floating { seen.push(w) }
+        for w in p.hide { seen.push(w) }
+        seen.sort()
+        assert seen == [w for w in 1u32..=n]
+    }
+}

@@ -1,0 +1,452 @@
+/// The model of the window manager (penrose's `StackSet`): screens show workspaces, and
+/// workspaces hold stacks of windows. The backend changes it, asks for a `Plan`, and applies that.
+namespace tessera.core
+
+pub struct Workspace { pub tag: str, pub stack: Option<Stack>, pub layouts: Layouts }
+
+@derive(Copy, Eq, Show)
+pub struct Screen {
+    pub area: Rect,
+    pub workspace: u64,
+    /// The laptop's own display, which a lone window fills.
+    pub builtin: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Display { pub area: Rect, pub builtin: bool = false }
+
+@derive(Copy, Eq, Show)
+pub struct Placement { pub id: u32, pub rect: Rect }
+
+/// What the backend has to do to bring the screen in line with the model.
+@derive(Eq, Show)
+pub struct Plan {
+    /// Where the tiled windows and scratchpads on visible workspaces go.
+    pub place: Vec<Placement> = [],
+    /// Floating windows on visible workspaces.
+    pub floating: Vec<u32> = [],
+    /// Windows to park off screen.
+    pub hide: Vec<u32> = [],
+    pub focus: Option<u32> = .None,
+    /// Windows to raise in order; the last ends up on top.
+    pub raise: Vec<u32> = [],
+}
+
+/// A scratchpad's size as fractions of the screen it is centred on.
+@derive(Copy, Eq, Show)
+pub struct PadSize { pub width: f64 = 0.6, pub height: f64 = 0.6 }
+
+pub fn PadSize.new(width: f64, height: f64) -> PadSize {
+    PadSize { width: std.f64.clamp(width, 0.1, 1.0), height: std.f64.clamp(height, 0.1, 1.0) }
+}
+
+pub fn PadSize.rect_in(p: PadSize, a: Rect) -> Rect {
+    let w = std.f64.round(a.w * p.width)
+    let h = std.f64.round(a.h * p.height)
+    Rect { x: std.f64.round(a.x + (a.w - w) / 2.0), y: std.f64.round(a.y + (a.h - h) / 2.0), w, h }
+}
+
+pub struct StackSet {
+    pub workspaces: Vec<Workspace>,
+    pub screens: Vec<Screen>,
+    pub focused_screen: u64,
+    pub floating: Set<u32>,
+    /// Window to workspace index.
+    priv owner: Map<u32, u64>,
+    priv previous: Option<u64>,
+    pub pad_sizes: Map<str, PadSize>,
+    /// Scratchpad name to the window that plays it.
+    pub pads: Map<str, u32>,
+    /// Hidden scratchpad windows: known, but on no workspace.
+    pub stashed: Set<u32>,
+    /// The share of an external display's width that a workspace's only tiled window gets.
+    pub single_width: f64,
+    pub single_on_builtin: bool,
+    /// Windows by when they last had focus, latest first.
+    priv history: Vec<u32>,
+}
+
+priv const HISTORY: u64 = 32
+
+pub fn StackSet.new(tags: Vec<str>, layouts: Layouts, displays: Vec<Display>) -> StackSet
+requires tags.len() > 0 && displays.len() > 0 {
+    let s = StackSet {
+        workspaces: [Workspace { tag: tag.clone(), stack: .None, layouts: layouts.clone() } for tag in tags]
+        screens: []
+        focused_screen: 0
+        floating: Set.new()
+        owner: Map.new()
+        previous: .None
+        pad_sizes: Map.new()
+        pads: Map.new()
+        stashed: Set.new()
+        single_width: 1.0
+        single_on_builtin: false
+        history: []
+    }
+    s.set_screens(displays)
+    s
+}
+
+// Questions
+
+pub fn StackSet.current_index(s: StackSet) -> u64 { s.screens[s.focused_screen].workspace }
+pub fn StackSet.current(s: StackSet) -> view Workspace { s.workspaces[s.current_index()] }
+pub fn StackSet.focused(s: StackSet) -> Option<u32> { s.current().focused() }
+pub fn StackSet.contains(s: StackSet, w: u32) -> bool { s.owner.contains(w) || s.stashed.contains(w) }
+pub fn StackSet.is_floating(s: StackSet, w: u32) -> bool { s.floating.contains(w) }
+pub fn StackSet.window_count(s: StackSet) -> u64 { s.owner.len() }
+pub fn StackSet.owner_of(s: StackSet, w: u32) -> Option<u64> { s.owner.get_cloned(w) }
+
+pub fn Workspace.focused(ws: Workspace) -> Option<u32> {
+    if ws.stack is .Some(st) { .Some(st.focused()) } else { .None }
+}
+
+pub fn Workspace.windows(ws: Workspace) -> Vec<u32> {
+    if ws.stack is .Some(st) { st.items().to_vec() } else { [] }
+}
+
+pub fn StackSet.tag_of(s: StackSet, w: u32) -> Option<str> {
+    if s.owner_of(w) is .Some(i) { .Some(s.workspaces[i].tag.clone()) } else { .None }
+}
+
+pub fn StackSet.index_of_tag(s: StackSet, tag: str) -> Option<u64> { s.workspaces.find_index { ws => ws.tag == tag } }
+pub fn StackSet.screen_showing(s: StackSet, w: u64) -> Option<u64> { s.screens.find_index { sc => sc.workspace == w } }
+pub fn StackSet.screen_at(s: StackSet, x: f64, y: f64) -> Option<u64> { s.screens.find_index { sc => sc.area.contains(x, y) } }
+
+pub fn StackSet.is_visible(s: StackSet, w: u32) -> bool {
+    if s.owner_of(w) is .Some(i) { s.screen_showing(i).is_some() } else { false }
+}
+
+// Screens
+
+/// Matches the displays that are connected now. Screens that stay keep their workspaces; new
+/// ones take the first workspaces nobody shows. Displays beyond the workspaces are ignored.
+pub fn StackSet.set_screens(mut s: StackSet, displays: Vec<Display>) requires displays.len() > 0 {
+    let n = std.num.min(displays.len(), s.workspaces.len())
+    let next: Vec<Screen> = []
+    for i in 0..n {
+        let Display { area, builtin } = displays[i]
+        let workspace = if i < s.screens.len() { s.screens[i].workspace } else {
+            loop (w: u64 = 0) {
+                if !(next.find_index { sc => sc.workspace == w }).is_some() { break w }
+                continue(w + 1)
+            }
+        }
+        next.push(Screen { area, workspace, builtin })
+    }
+    s.screens = move next
+    s.focused_screen = std.num.min(s.focused_screen, n - 1)
+}
+
+pub fn StackSet.focus_screen(mut s: StackSet, i: u64) {
+    if i >= s.screens.len() || i == s.focused_screen { return }
+    s.previous = .Some(s.current_index())
+    s.focused_screen = i
+}
+
+// Workspaces
+
+priv fn show(mut s: StackSet, w: u64) {
+    let cur = s.current_index()
+    if w == cur { return }
+    s.previous = .Some(cur)
+    if s.screen_showing(w) is .Some(i) { s.focused_screen = i } else { s.screens[s.focused_screen].workspace = w }
+}
+
+/// Shows `tag` on the focused screen, or focuses the screen that already shows it.
+pub fn StackSet.focus_tag(mut s: StackSet, tag: str) {
+    if s.index_of_tag(tag) is .Some(w) { show(mut s, w) }
+}
+
+pub fn StackSet.focus_previous_tag(mut s: StackSet) {
+    if s.previous is .Some(w) { show(mut s, w) }
+}
+
+/// The next workspace that no screen shows.
+pub fn StackSet.cycle_tag(mut s: StackSet, d: Direction) {
+    let n = s.workspaces.len()
+    let w = s.current_index()
+    for _ in 0..n {
+        w = step(w, n, d)
+        if s.screen_showing(w).is_none() {
+            show(mut s, w)
+            return
+        }
+    }
+}
+
+// Windows
+
+/// Adds a window, focused, to `tag` or else the current workspace.
+pub fn StackSet.insert(mut s: StackSet, w: u32, tag: Option<str>, floating: bool) {
+    if s.owner.contains(w) { return }
+    let at = s.current_index()
+    if tag is .Some(t) { if s.index_of_tag(t) is .Some(i) { at = i } }
+    if s.workspaces[at].stack.is_some() {
+        edit_stack(mut s, at) { mut st => st.insert(w) }
+    } else {
+        s.workspaces[at].stack = .Some(Stack.of(w))
+    }
+    s.owner.insert(w, at)
+    if floating { let _ = s.floating.insert(w) }
+}
+
+priv fn edit_stack(mut s: StackSet, at: u64, f: (mut Stack) -> ()) {
+    let .Some(st) = std.Option.take(mut s.workspaces[at].stack) else { return }
+    f(mut st)
+    s.workspaces[at].stack = .Some(move st)
+}
+
+/// Takes a window off its workspace, leaving scratchpads and history alone.
+priv fn detach(mut s: StackSet, w: u32) -> Option<u64> {
+    let .Some(at) = s.owner.remove(w) else { return .None }
+    if std.Option.take(mut s.workspaces[at].stack) is .Some(old) {
+        let st = old.clone()
+        if st.remove(w) { s.workspaces[at].stack = .Some(move st) }
+    }
+    let _ = s.floating.remove(w)
+    .Some(at)
+}
+
+/// Forgets a window. Returns the tag it was on.
+pub fn StackSet.remove(mut s: StackSet, w: u32) -> Option<str> {
+    s.history.retain { h => h != w }
+    if s.pad_of(w) is .Some(name) { let _ = s.pads.remove(name) }
+    let _ = s.stashed.remove(w)
+    if detach(mut s, w) is .Some(at) { .Some(s.workspaces[at].tag.clone()) } else { .None }
+}
+
+/// Focuses a window wherever it is, bringing its workspace into view.
+pub fn StackSet.focus_window(mut s: StackSet, w: u32) {
+    if s.stashed.contains(w) { return unstash(mut s, w) }
+    let .Some(at) = s.owner_of(w) else { return }
+    show(mut s, at)
+    edit_stack(mut s, at) { mut st => { let _ = st.focus_on(w) } }
+}
+
+/// Follows a focus change the user made, but never switches workspaces for it.
+pub fn StackSet.note_focused(mut s: StackSet, w: u32) {
+    if s.is_visible(w) { s.focus_window(w) }
+}
+
+/// Changes the current workspace's stack, if it has one.
+pub fn StackSet.edit_current(mut s: StackSet, f: (mut Stack) -> ()) {
+    let at = s.current_index()
+    edit_stack(mut s, at, f)
+}
+
+/// Moves a window to another workspace. It stays floating if it was.
+pub fn StackSet.move_to_tag(mut s: StackSet, w: u32, tag: str) {
+    let .Some(from) = s.owner_of(w) else { return }
+    let .Some(to) = s.index_of_tag(tag) else { return }
+    if from == to { return }
+    let floating = s.is_floating(w)
+    let _ = detach(mut s, w)
+    s.insert(w, .Some(tag.clone()), floating)
+}
+
+pub fn StackSet.move_to_screen(mut s: StackSet, w: u32, i: u64) {
+    if i >= s.screens.len() { return }
+    let tag = s.workspaces[s.screens[i].workspace].tag.clone()
+    s.move_to_tag(w, tag)
+}
+
+/// Swaps two windows' places, even across workspaces. `a` gets the focus.
+pub fn StackSet.swap(mut s: StackSet, a: u32, b: u32) {
+    if a == b { return }
+    let .Some(wa) = s.owner_of(a) else { return }
+    let .Some(wb) = s.owner_of(b) else { return }
+    edit_stack(mut s, wa) { mut st => st.exchange(a, b) }
+    if wb != wa { edit_stack(mut s, wb) { mut st => st.exchange(a, b) } }
+    s.owner.insert(a, wb)
+    s.owner.insert(b, wa)
+    edit_stack(mut s, wb) { mut st => { let _ = st.focus_on(a) } }
+    if s.screen_showing(wb) is .Some(i) { s.focused_screen = i }
+}
+
+pub fn StackSet.set_floating(mut s: StackSet, w: u32, on: bool) {
+    if !s.owner.contains(w) { return }
+    let _ = if on { s.floating.insert(w) } else { s.floating.remove(w) }
+}
+
+/// Remembers that a window got focus, by any means.
+pub fn StackSet.record_focus(mut s: StackSet, w: u32) {
+    s.history.retain { h => h != w }
+    s.history.insert(0, w) ?? ()
+    if s.history.len() > HISTORY { let _ = s.history.pop() ?? 0 }
+}
+
+/// The window that had focus before the focused one, on any workspace.
+pub fn StackSet.previously_focused(s: StackSet) -> Option<u32> {
+    let now = s.focused()
+    for h in s.history { if now != .Some(h) && s.contains(h) { return .Some(h) } }
+    .None
+}
+
+// Layouts
+
+pub fn StackSet.send(mut s: StackSet, m: Message) {
+    let at = s.current_index()
+    s.workspaces[at].layouts.handle(m)
+}
+
+priv fn tiled_on(s: StackSet, at: u64) -> Vec<u32> { s.workspaces[at].windows().filter { w => !s.floating.contains(w) } }
+
+/// Makes the focused window bigger or smaller. False if it is floating.
+pub fn StackSet.resize_focused(mut s: StackSet, grow: bool) -> bool {
+    let .Some(w) = s.focused() else { return true }
+    if s.is_floating(w) { return false }
+    let tiled = tiled_on(s, s.current_index())
+    if tiled.len() > 1 { if index_in(tiled, w) is .Some(index) { s.send(.Resize { index, count: tiled.len(), grow }) } }
+    true
+}
+
+/// The user dragged a tiled window's edge to this size: refit its workspace around it.
+pub fn StackSet.resized(mut s: StackSet, w: u32, width: f64, height: f64, area: Rect) {
+    let .Some(at) = s.owner_of(w) else { return }
+    if s.is_floating(w) || area.w <= 0.0 || area.h <= 0.0 { return }
+    let tiled = tiled_on(s, at)
+    if tiled.len() < 2 { return }
+    let .Some(index) = index_in(tiled, w) else { return }
+    s.workspaces[at].layouts.handle(.ResizeTo { index, count: tiled.len(), width: width / area.w, height: height / area.h })
+}
+
+/// Replaces every workspace's layouts, staying on the one with the same id if it is still there.
+pub fn StackSet.set_layouts(mut s: StackSet, layouts: Layouts) {
+    for ws in mut s.workspaces {
+        let next = layouts.clone()
+        let _ = next.select(ws.layouts.current().id)
+        ws.layouts = move next
+    }
+}
+
+// Scratchpads
+
+pub fn StackSet.pad_of(s: StackSet, w: u32) -> Option<str> {
+    let ids = s.pads.values_view()
+    for i in 0..ids.len() { if ids[i] == w { return .Some(s.pads.keys_view()[i].clone()) } }
+    .None
+}
+
+/// Sets which scratchpads exist. Windows of those that went away become ordinary floating ones.
+pub fn StackSet.define_pads(mut s: StackSet, move sizes: Map<str, PadSize>) {
+    s.pad_sizes = move sizes
+    for (name, w) in s.pads.entries() { if !s.pad_sizes.contains(name) { s.release_pad(w) } }
+}
+
+/// Makes `w` play a scratchpad. A window that played it before is released.
+pub fn StackSet.claim_pad(mut s: StackSet, name: str, w: u32) {
+    if !s.contains(w) || !s.pad_sizes.contains(name) { return }
+    if s.pad_of(w) is .Some(old) { let _ = s.pads.remove(old) }
+    if s.pads.get_cloned(name) is .Some(before) { s.release_pad(before) }
+    s.pads.insert(name.clone(), w)
+    s.set_floating(w, true)
+}
+
+pub fn StackSet.release_pad(mut s: StackSet, w: u32) {
+    let .Some(name) = s.pad_of(w) else { return }
+    let _ = s.pads.remove(name)
+    if s.stashed.contains(w) { unstash(mut s, w) }
+}
+
+/// Shows the scratchpad here, focused; or hides it if it has the focus already. False when no
+/// window plays it yet.
+pub fn StackSet.toggle_pad(mut s: StackSet, name: str) -> bool {
+    let .Some(w) = s.pads.get_cloned(name) else { return false }
+    if s.stashed.contains(w) {
+        unstash(mut s, w)
+    } else if s.owner_of(w) == .Some(s.current_index()) {
+        if s.focused() == .Some(w) {
+            let _ = detach(mut s, w)
+            let _ = s.stashed.insert(w)
+        } else {
+            s.focus_window(w)
+        }
+    } else {
+        let tag = s.current().tag.clone()
+        s.move_to_tag(w, tag)
+        s.focus_window(w)
+    }
+    true
+}
+
+priv fn unstash(mut s: StackSet, w: u32) {
+    let _ = s.stashed.remove(w)
+    s.insert(w, .None, true)
+}
+
+// Planning
+
+/// Where everything should be. It runs on every refresh, and changes nothing.
+pub fn StackSet.plan(s: StackSet) -> Plan {
+    let p = Plan { focus: s.focused() }
+    p.place.reserve(s.owner.len())
+    let tiled: Vec<u32> = []
+    for sc in s.screens {
+        let ws = s.workspaces[sc.workspace]
+        let .Some(st) = ws.stack else { continue }
+        let floats: Vec<u32> = []
+        tiled.clear()
+        for w in st.items() {
+            if !s.floating.contains(w) {
+                tiled.push(w)
+                continue
+            }
+            floats.push(w)
+            match pad_rect(s, w, sc.area) {
+                .Some(rect) => p.place.push(Placement { id: w, rect })
+                .None => p.floating.push(w)
+            }
+        }
+        let layout = ws.layouts.current()
+        let rects = layout.arrange(tiled.len(), sc.area)
+        if tiled.len() == 1 && s.single_width < 1.0 && (!sc.builtin || s.single_on_builtin) {
+            rects[0] = narrow(rects[0], sc.area, s.single_width)
+        }
+        for i in 0..tiled.len() { p.place.push(Placement { id: tiled[i], rect: rects[i] }) }
+        if layout.overlaps() && !s.floating.contains(st.focused()) { p.raise.push(st.focused()) }
+        // Floating windows sit above tiled ones.
+        for w in floats { p.raise.push(w) }
+    }
+    for i in 0..s.workspaces.len() {
+        if s.screen_showing(i).is_some() { continue }
+        if s.workspaces[i].stack is .Some(st) { for w in st.items() { p.hide.push(w) } }
+    }
+    for w in s.stashed.items_view() { p.hide.push(w) }
+    p
+}
+
+priv fn pad_rect(s: StackSet, w: u32, area: Rect) -> Option<Rect> {
+    if s.pads.is_empty() { return .None }
+    let .Some(name) = s.pad_of(w) else { return .None }
+    if s.pad_sizes.get_cloned(name) is .Some(size) { .Some(size.rect_in(area)) } else { .None }
+}
+
+/// The nearest tiled window wholly to that side on the same screen: closest across, then down.
+pub fn StackSet.neighbor(s: StackSet, w: u32, left: bool) -> Option<u32> {
+    let .Some(at) = s.owner_of(w) else { return .None }
+    let mine = tiled_on(s, at)
+    let place = s.plan().place.filter { p => mine.contains(p.id) }
+    let .Some(i) = place.find_index { p => p.id == w } else { return .None }
+    let from = place[i].rect
+    let best: Option<u32> = .None
+    let best_x = std.f64.INFINITY
+    let best_y = std.f64.INFINITY
+    for p in place {
+        let dx = if left { from.x - p.rect.max_x() } else { p.rect.x - from.max_x() }
+        let dy = (p.rect.mid_y() - from.mid_y()).abs()
+        if p.id != w && dx > -2.0 && (dx < best_x || (dx == best_x && dy < best_y)) {
+            best = .Some(p.id)
+            best_x = dx
+            best_y = dy
+        }
+    }
+    best
+}
+
+/// Screens are ordered left to right.
+pub fn StackSet.screen_beside(s: StackSet, left: bool) -> Option<u64> {
+    let i = s.focused_screen
+    if left { if i > 0 { .Some(i - 1) } else { .None } } else if i + 1 < s.screens.len() { .Some(i + 1) } else { .None }
+}

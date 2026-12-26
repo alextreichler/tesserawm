@@ -1,0 +1,175 @@
+/// A Mac that exists only in memory: apps, windows, displays, a pointer and a clock. The tests
+/// run the real window manager against it.
+namespace tessera
+
+@derive(Eq)
+struct FakeWindow {
+    pid: i32,
+    title: str,
+    subrole: str = "AXStandardWindow",
+    frame: tessera.core.Rect,
+    full_screen: bool = false,
+    minimized: bool = false,
+    resizable: bool = true,
+    /// The app rounds sizes down to a multiple of this.
+    grid: f64 = 1.0,
+}
+
+@derive(Eq)
+struct FakeApp { name: str, bundle: str, windows: Vec<u32>, not_ready: u32 = 0 }
+
+@derive(Eq)
+struct World {
+    now: u64 = 1_000_000_000,
+    apps: Map<i32, FakeApp>,
+    windows: Map<u32, FakeWindow>,
+    monitors: Vec<Monitor>,
+    frontmost: i32 = 0,
+    focused: Map<i32, u32>,
+    pointer: Pointer,
+    events: Vec<Event> = [],
+    timers: Vec<(u64, u32)> = [],
+    ops: Vec<Op> = [],
+    raised: Vec<u32> = [],
+    borders: Map<u32, tessera.core.Rect>,
+    border_calls: u64 = 0,
+    hotkeys: u64 = 0,
+    taken: Vec<u32> = [],
+    sent: Map<i32, str>,
+    closed: Vec<i32> = [],
+    spawned: Vec<str> = [],
+    status: str = "",
+    choice: Option<u64> = .None,
+    menu: str = "",
+    listed: Vec<Listed> = [],
+    warps: u64 = 0,
+}
+
+service Pretend {
+    fn world() -> World;
+    fn set(move w: World);
+}
+
+fn World.new() -> World {
+    let screen = Box { x: 0.0, y: 25.0, w: 1600.0, h: 975.0 }
+    let full = Box { x: 0.0, y: 0.0, w: 1600.0, h: 1000.0 }
+    World {
+        apps: Map.new(), windows: Map.new(), focused: Map.new(), borders: Map.new(), sent: Map.new()
+        monitors: [Monitor { usable: screen, full, builtin: 1 }], pointer: Pointer { x: 1.0, y: 1.0, buttons: 0 }
+    }
+}
+
+fn World.app(mut w: World, pid: i32, name: str) {
+    w.apps.insert(pid, FakeApp { name: name.clone(), bundle: "com.test.${name.lower()}", windows: [] })
+}
+
+fn World.open(mut w: World, pid: i32, id: u32, title: str) {
+    w.windows.insert(id, FakeWindow { pid, title: title.clone(), frame: tessera.core.Rect.new(100.0, 100.0, 500.0, 400.0) })
+    let _ = w.apps.modify(pid) { mut a => a.windows.push(id) }
+}
+
+fn World.edit(mut w: World, id: u32, f: (mut FakeWindow) -> ()) { let _ = w.windows.modify(id) { mut x => f(mut x) } }
+
+layer Mac.Pretend: Mac, Pretend {
+    let s: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex<World>(World.new())
+    fn world() -> World { s.with_mutex { mut w => w.clone() } }
+    fn set(move w: World) { s.with_mutex { mut old => old = w.clone() } }
+
+    fn start() {}
+    fn watch_apps() {}
+    fn next(_wait: bool) -> Option<Event> {
+        s.with_mutex { mut w => if w.events.is_empty() { Option.None } else { Option.Some(w.events.remove(0) ?? Event.Quit) } }
+    }
+    fn now_ns() -> u64 { s.with_mutex { mut w => { w.now += 1000; w.now } } }
+    fn timer(ms: u32, token: u32) { s.with_mutex { mut w => w.timers.push((w.now + ms.to_u64() * 1_000_000, token)) } }
+    fn watch_fd(_fd: i32) {}
+    fn rewatch_fd(_fd: i32) {}
+    fn close_fd(fd: i32) { s.with_mutex { mut w => w.closed.push(fd) } }
+    fn send(fd: i32, bytes: [u8]) -> bool {
+        s.with_mutex { mut w =>
+            let all = "${w.sent.get_cloned(fd) ?? ""}${std.bytes.to_str(bytes) ?? ""}"
+            w.sent.insert(fd, all)
+            !w.closed.contains(fd)
+        }
+    }
+    fn watch_files(_paths: Vec<str>) {}
+    fn watch_pointer(_on: bool) {}
+
+    fn trusted(_prompt: bool) -> bool { true }
+    fn apps() -> Vec<i32> { s.with_mutex { mut w => { let k = w.apps.keys(); k.sort(); k } } }
+    fn observe(pid: i32) -> Observed {
+        s.with_mutex { mut w =>
+            let out: Observed = .No
+            w.apps.modify(pid) { mut a => if a.not_ready > 0 { a.not_ready -= 1; out = .NotReady } else { out = .Yes } }
+            out
+        }
+    }
+    fn forget_app(_pid: i32) {}
+    fn app_name(pid: i32) -> str { s.with_mutex { mut w => if w.apps.get_view(pid) is .Some(a) { a.name.clone() } else { "" } } }
+    fn bundle_id(pid: i32) -> Option<str> { s.with_mutex { mut w => if w.apps.get_view(pid) is .Some(a) { Option.Some(a.bundle.clone()) } else { Option.None } } }
+    fn frontmost() -> i32 { s.with_mutex { mut w => w.frontmost } }
+    fn windows_of(pid: i32) -> Vec<u32> { s.with_mutex { mut w => if w.apps.get_view(pid) is .Some(a) { a.windows.clone() } else { [] } } }
+    fn focused_window(pid: i32) -> Option<u32> { s.with_mutex { mut w => w.focused.get_cloned(pid) } }
+    fn title(id: u32) -> str { s.with_mutex { mut w => if w.windows.get_view(id) is .Some(x) { x.title.clone() } else { "" } } }
+    fn role(id: u32) -> str { s.with_mutex { mut w => if w.windows.contains(id) { "AXWindow" } else { "" } } }
+    fn subrole(id: u32) -> str { s.with_mutex { mut w => if w.windows.get_view(id) is .Some(x) { x.subrole.clone() } else { "" } } }
+    fn traits(id: u32) -> Traits {
+        s.with_mutex { mut w =>
+            if w.windows.get_view(id) is .Some(x) { Traits { full_screen: x.full_screen, minimized: x.minimized, resizable: x.resizable } }
+            else { Traits { full_screen: false, minimized: false, resizable: false } }
+        }
+    }
+    fn frame(id: u32) -> Option<tessera.core.Rect> { s.with_mutex { mut w => if w.windows.get_view(id) is .Some(x) { Option.Some(x.frame) } else { Option.None } } }
+    fn watch_window(_id: u32, _pid: i32) {}
+    fn forget_window(_id: u32) {}
+    fn raise(id: u32) { s.with_mutex { mut w => w.raised.push(id) } }
+    fn press_close(id: u32) { s.with_mutex { mut w => { let _ = w.windows.remove(id); w.events.push(.WindowGone { id }) } } }
+    fn apply(mut ops: Vec<Op>) {
+        s.with_mutex { mut w =>
+            for i in 0..ops.len() {
+                let o = ops[i]
+                w.ops.push(o)
+                let front: Option<i32> = .None
+                w.windows.modify(o.id) { mut x =>
+                    if o.does & DO_READ_BEFORE != 0 { ops[i].ok = 1; ops[i].box = Box.of(x.frame) }
+                    if o.does & (DO_SIZE | DO_SIZE_FIRST) != 0 {
+                        x.frame.w = std.f64.floor(o.box.w / x.grid) * x.grid
+                        x.frame.h = std.f64.floor(o.box.h / x.grid) * x.grid
+                    }
+                    if o.does & DO_POSITION != 0 { x.frame.x = o.box.x; x.frame.y = o.box.y }
+                    if o.does & DO_READ_AFTER != 0 { ops[i].ok = 1; ops[i].box = Box.of(x.frame) }
+                    if o.does & DO_FRONT != 0 { front = .Some(x.pid) }
+                }
+                if front is .Some(p) { w.frontmost = p }
+                if o.does & DO_FOCUS != 0 { w.focused.insert(o.pid, o.id) }
+            }
+        }
+    }
+    fn read_later(ids: Vec<u32>) {
+        s.with_mutex { mut w => for id in ids { if w.windows.get_cloned(id) is .Some(x) { w.events.push(.Frame { id, rect: x.frame }) } } }
+    }
+    fn monitors() -> Vec<Monitor> { s.with_mutex { mut w => w.monitors.clone() } }
+    fn pointer() -> Pointer { s.with_mutex { mut w => w.pointer } }
+    fn warp(x: f64, y: f64) { s.with_mutex { mut w => { w.pointer = Pointer { x, y, buttons: 0 }; w.warps += 1 } } }
+    fn on_screen() -> Vec<Listed> { s.with_mutex { mut w => w.listed.clone() } }
+    fn hotkey(code: u32, _mods: u32, _at: u64) -> bool {
+        s.with_mutex { mut w => if w.taken.contains(code) { false } else { w.hotkeys += 1; true } }
+    }
+    fn clear_hotkeys() { s.with_mutex { mut w => w.hotkeys = 0 } }
+    fn border(id: u32, rect: tessera.core.Rect, _width: f64, _radius: f64, _rgba: u32) {
+        s.with_mutex { mut w => { w.borders.insert(id, rect); w.border_calls += 1 } }
+    }
+    fn border_above(_id: u32) {}
+    fn border_hide(id: u32) { s.with_mutex { mut w => { let _ = w.borders.remove(id) } } }
+    fn border_drop(id: u32) { s.with_mutex { mut w => { let _ = w.borders.remove(id) } } }
+    fn status(lines: str, _tip: str) { s.with_mutex { mut w => w.status = lines.clone() } }
+    fn hide_status() { s.with_mutex { mut w => w.status = "" } }
+    fn menu(lines: str) -> Option<u64> { s.with_mutex { mut w => { w.menu = lines.clone(); w.choice } } }
+    fn bundle_running(_id: str) -> bool { false }
+    fn process_running(_name: str) -> bool { false }
+    fn spawn(args: Vec<str>) -> bool { s.with_mutex { mut w => w.spawned.push(std.text.join(args, " ")) }; true }
+    fn pid() -> i32 { 1 }
+    fn parent() -> i32 { 1 }
+    fn program_folder() -> str { "/app" }
+    fn temporary_folder() -> str { "/tmp/" }
+}

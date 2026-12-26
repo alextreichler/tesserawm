@@ -1,0 +1,357 @@
+/// What the window manager needs from macOS. `Mac.Live` calls `mac.m`; tests provide a pretend
+/// Mac instead, so the window manager's own code runs the same in both.
+namespace tessera
+
+/// Same layout as `Box` in mac.m. Coordinates start at the top left of the main display.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Box { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+pub fn Box.of(r: tessera.core.Rect) -> Box { Box { x: r.x, y: r.y, w: r.w, h: r.h } }
+pub fn Box.rect(b: Box) -> tessera.core.Rect { tessera.core.Rect { x: b.x, y: b.y, w: b.w, h: b.h } }
+priv fn nowhere() -> Box { Box { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+
+@derive(Copy, Eq, Show)
+pub enum Event {
+    AppOpened { pid: i32 },
+    AppGone { pid: i32 },
+    AppHidden { pid: i32 },
+    AppShown { pid: i32 },
+    AppActive { pid: i32 },
+    ScreensChanged,
+    WindowOpened { id: u32, pid: i32 },
+    WindowFocused { id: u32 },
+    WindowGone { id: u32 },
+    WindowMinimized { id: u32 },
+    WindowRestored { id: u32 },
+    WindowMoved { id: u32 },
+    WindowResized { id: u32 },
+    Key { at: u64 },
+    Timer { token: u32 },
+    Readable { fd: i32 },
+    FileChanged,
+    MenuClicked,
+    PointerMoved,
+    /// The answer to `read_later`.
+    Frame { id: u32, rect: tessera.core.Rect },
+    Quit,
+}
+
+/// One thing for `apply` to do to a window: any of the `DO_` bits, in the order they're listed.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Op { pub id: u32, pub pid: i32, pub does: u32, pub ok: u32, pub box: Box }
+
+pub const DO_READ_BEFORE: u32 = 8
+pub const DO_SIZE_FIRST: u32 = 1
+pub const DO_POSITION: u32 = 2
+pub const DO_SIZE: u32 = 4
+pub const DO_READ_AFTER: u32 = 16
+/// Make it its app's main window and raise it.
+pub const DO_FOCUS: u32 = 32
+/// With `DO_FOCUS`: bring the app to the front too.
+pub const DO_FRONT: u32 = 64
+
+/// A window on screen, whoever it belongs to.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Listed { pub id: u32, pub pid: i32, pub layer: i32, pub spare: u32, pub alpha: f64, pub box: Box }
+
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Monitor { pub usable: Box, pub full: Box, pub builtin: u64 }
+
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Pointer { pub x: f64, pub y: f64, pub buttons: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Observed { Yes, NotReady, No }
+
+@derive(Copy, Eq, Show)
+pub struct Traits { pub full_screen: bool, pub minimized: bool, pub resizable: bool }
+
+pub service Mac {
+    /// Sets up the app: call it before anything else that shows or waits.
+    fn start();
+    /// Starts sending app and display events.
+    fn watch_apps();
+    /// The next event. Without `wait`, `.None` means that nothing more is pending.
+    fn next(wait: bool) -> Option<Event>;
+    fn now_ns() -> u64;
+    fn timer(ms: u32, token: u32);
+    /// Sends one `Readable`, then pauses until `rewatch_fd`.
+    fn watch_fd(fd: i32);
+    fn rewatch_fd(fd: i32);
+    fn close_fd(fd: i32);
+    /// Sends all of it, or gives up after two seconds.
+    fn send(fd: i32, bytes: [u8]) -> bool;
+    /// Replaces the files being watched.
+    fn watch_files(paths: Vec<str>);
+    fn watch_pointer(on: bool);
+
+    fn trusted(prompt: bool) -> bool;
+    fn apps() -> Vec<i32>;
+    fn observe(pid: i32) -> Observed;
+    fn forget_app(pid: i32);
+    fn app_name(pid: i32) -> str;
+    fn bundle_id(pid: i32) -> Option<str>;
+    fn frontmost() -> i32;
+    fn windows_of(pid: i32) -> Vec<u32>;
+    fn focused_window(pid: i32) -> Option<u32>;
+    fn title(id: u32) -> str;
+    fn role(id: u32) -> str;
+    fn subrole(id: u32) -> str;
+    fn traits(id: u32) -> Traits;
+    fn frame(id: u32) -> Option<tessera.core.Rect>;
+    fn watch_window(id: u32, pid: i32);
+    fn forget_window(id: u32);
+    fn raise(id: u32);
+    fn press_close(id: u32);
+    /// Runs the operations, each app's on its own thread. Keep an app's operations together.
+    fn apply(mut ops: Vec<Op>);
+    fn read_later(ids: Vec<u32>);
+
+    fn monitors() -> Vec<Monitor>;
+    fn pointer() -> Pointer;
+    fn warp(x: f64, y: f64);
+    fn on_screen() -> Vec<Listed>;
+
+    fn hotkey(code: u32, mods: u32, at: u64) -> bool;
+    fn clear_hotkeys();
+
+    fn border(id: u32, rect: tessera.core.Rect, width: f64, radius: f64, rgba: u32);
+    fn border_above(id: u32);
+    fn border_hide(id: u32);
+    fn border_drop(id: u32);
+
+    fn status(lines: str, tip: str);
+    fn hide_status();
+    /// Shows a menu and waits. The answer is the number of the chosen line.
+    fn menu(lines: str) -> Option<u64>;
+
+    fn bundle_running(id: str) -> bool;
+    fn process_running(name: str) -> bool;
+    fn spawn(args: Vec<str>) -> bool;
+    fn pid() -> i32;
+    fn parent() -> i32;
+    fn program_folder() -> str;
+    fn temporary_folder() -> str;
+}
+
+@repr(C) @derive(Copy)
+priv struct RawEvent { kind: u32, id: u32, pid: i32, spare: u32, box: Box }
+
+priv extern service Raw {
+    fn start() = "tess_start"
+    fn watch_apps() = "tess_watch_apps"
+    fn next(mut e: RawEvent, wait: i32) -> i32 = "tess_next"
+    fn timer(ms: u32, token: u32) = "tess_timer"
+    fn watch_fd(fd: i32) = "tess_watch_fd"
+    fn rewatch_fd(fd: i32) = "tess_rewatch_fd"
+    fn close_fd(fd: i32) = "tess_close_fd"
+    fn send(fd: i32, bytes: [u8]) -> i32 = "tess_send"
+    fn watch_file(path: [u8]) = "tess_watch_file"
+    fn unwatch_files() = "tess_unwatch_files"
+    fn watch_pointer(on: i32) = "tess_watch_pointer"
+    fn trusted(prompt: i32) -> i32 = "tess_trusted"
+    fn apps(mut out: [i32]) -> u64 = "tess_apps"
+    fn observe(pid: i32) -> i32 = "tess_observe"
+    fn forget_app(pid: i32) = "tess_forget_app"
+    fn app_text(pid: i32, bundle: i32, mut out: [u8]) -> u64 = "tess_app_text"
+    fn frontmost() -> i32 = "tess_frontmost"
+    fn windows_of(pid: i32, mut out: [u32]) -> u64 = "tess_windows_of"
+    fn focused_window(pid: i32) -> u32 = "tess_focused_window"
+    fn window_text(id: u32, which: i32, mut out: [u8]) -> u64 = "tess_window_text"
+    fn window_flags(id: u32) -> u32 = "tess_window_flags"
+    fn frame(id: u32, mut out: Box) -> i32 = "tess_frame"
+    fn watch_window(id: u32, pid: i32) = "tess_watch_window"
+    fn forget_window(id: u32) = "tess_forget_window"
+    fn raise(id: u32) = "tess_raise"
+    fn close_window(id: u32) = "tess_close_window"
+    fn apply(mut ops: [Op]) = "tess_apply"
+    fn read_later(ids: [u32]) = "tess_read_later"
+    fn displays(mut out: [Monitor]) -> u64 = "tess_displays"
+    fn pointer(mut out: Pointer) = "tess_pointer"
+    fn warp(x: f64, y: f64) = "tess_warp"
+    fn on_screen(mut out: [Listed]) -> u64 = "tess_on_screen"
+    fn hotkey(code: u32, mods: u32, id: u32) -> i32 = "tess_hotkey"
+    fn clear_hotkeys() = "tess_clear_hotkeys"
+    fn border(id: u32, r: Box, width: f64, radius: f64, rgba: u32) = "tess_border"
+    fn border_above(id: u32) = "tess_border_above"
+    fn border_hide(id: u32) = "tess_border_hide"
+    fn border_drop(id: u32) = "tess_border_drop"
+    fn status(lines: [u8], tip: [u8]) = "tess_status"
+    fn hide_status() = "tess_hide_status"
+    fn menu(lines: [u8]) -> i32 = "tess_menu"
+    fn bundle_running(id: [u8]) -> i32 = "tess_bundle_running"
+    fn process_running(name: [u8]) -> i32 = "tess_process_running"
+    fn spawn(args: [u8]) -> i32 = "tess_spawn"
+    fn pid() -> i32 = "tess_pid"
+    fn parent() -> i32 = "tess_ppid"
+    fn folder(temporary: i32, mut out: [u8]) -> u64 = "tess_folder"
+}
+
+priv const TEXT: u64 = 2048
+
+priv fn text_of(mut buf: Vec<u8>, n: u64) -> str {
+    buf.truncate(n)
+    buf.to_str() ?? ""
+}
+
+priv fn RawEvent.event(e: RawEvent) -> Option<Event> {
+    match e.kind {
+        1 => .Some(.AppOpened { pid: e.pid })
+        2 => .Some(.AppGone { pid: e.pid })
+        3 => .Some(.AppHidden { pid: e.pid })
+        4 => .Some(.AppShown { pid: e.pid })
+        5 => .Some(.AppActive { pid: e.pid })
+        6 => .Some(.ScreensChanged)
+        7 => .Some(.WindowOpened { id: e.id, pid: e.pid })
+        8 => .Some(.WindowFocused { id: e.id })
+        9 => .Some(.WindowGone { id: e.id })
+        10 => .Some(.WindowMinimized { id: e.id })
+        11 => .Some(.WindowRestored { id: e.id })
+        12 => .Some(.WindowMoved { id: e.id })
+        13 => .Some(.WindowResized { id: e.id })
+        14 => .Some(.Key { at: e.id.to_u64() })
+        15 => .Some(.Timer { token: e.id })
+        16 => .Some(.Readable { fd: e.id.to_i32() })
+        17 => .Some(.FileChanged)
+        18 => .Some(.MenuClicked)
+        19 => .Some(.PointerMoved)
+        20 => .Some(.Quit)
+        21 => .Some(.Frame { id: e.id, rect: e.box.rect() })
+        _ => .None
+    }
+}
+
+pub layer Mac.Live: Mac needs { Raw } {
+    fn start() { Raw.start() }
+    fn watch_apps() { Raw.watch_apps() }
+    fn next(wait: bool) -> Option<Event> {
+        let e = RawEvent { kind: 0, id: 0, pid: 0, spare: 0, box: nowhere() }
+        if Raw.next(mut e, if wait { 1 } else { 0 }) == 0 { return .None }
+        e.event()
+    }
+    fn now_ns() -> u64 { std.perf.now_ns() }
+    fn timer(ms: u32, token: u32) { Raw.timer(ms, token) }
+    fn watch_fd(fd: i32) { Raw.watch_fd(fd) }
+    fn rewatch_fd(fd: i32) { Raw.rewatch_fd(fd) }
+    fn close_fd(fd: i32) { Raw.close_fd(fd) }
+    fn send(fd: i32, bytes: [u8]) -> bool { Raw.send(fd, bytes) != 0 }
+    fn watch_files(paths: Vec<str>) {
+        Raw.unwatch_files()
+        for p in paths { Raw.watch_file(p) }
+    }
+    fn watch_pointer(on: bool) { Raw.watch_pointer(if on { 1 } else { 0 }) }
+
+    fn trusted(prompt: bool) -> bool { Raw.trusted(if prompt { 1 } else { 0 }) != 0 }
+    fn apps() -> Vec<i32> {
+        let out: Vec<i32> = Vec.filled(1024, 0)
+        let n = Raw.apps(mut out)
+        out.truncate(n)
+        out
+    }
+    fn observe(pid: i32) -> Observed {
+        match Raw.observe(pid) { 0 => .Yes, 1 => .NotReady, _ => .No }
+    }
+    fn forget_app(pid: i32) { Raw.forget_app(pid) }
+    fn app_name(pid: i32) -> str {
+        let b = Vec.zeroed_u8(TEXT)
+        let n = Raw.app_text(pid, 0, mut b)
+        text_of(mut b, n)
+    }
+    fn bundle_id(pid: i32) -> Option<str> {
+        let b = Vec.zeroed_u8(TEXT)
+        let n = Raw.app_text(pid, 1, mut b)
+        if n == 0 { .None } else { .Some(text_of(mut b, n)) }
+    }
+    fn frontmost() -> i32 { Raw.frontmost() }
+    fn windows_of(pid: i32) -> Vec<u32> {
+        let out: Vec<u32> = Vec.filled(512, 0)
+        let n = Raw.windows_of(pid, mut out)
+        out.truncate(n)
+        out
+    }
+    fn focused_window(pid: i32) -> Option<u32> {
+        let id = Raw.focused_window(pid)
+        if id == 0 { .None } else { .Some(id) }
+    }
+    fn title(id: u32) -> str {
+        let b = Vec.zeroed_u8(TEXT)
+        let n = Raw.window_text(id, 0, mut b)
+        text_of(mut b, n)
+    }
+    fn role(id: u32) -> str {
+        let b = Vec.zeroed_u8(TEXT)
+        let n = Raw.window_text(id, 1, mut b)
+        text_of(mut b, n)
+    }
+    fn subrole(id: u32) -> str {
+        let b = Vec.zeroed_u8(TEXT)
+        let n = Raw.window_text(id, 2, mut b)
+        text_of(mut b, n)
+    }
+    fn traits(id: u32) -> Traits {
+        let f = Raw.window_flags(id)
+        Traits { full_screen: f & 1 != 0, minimized: f & 2 != 0, resizable: f & 4 != 0 }
+    }
+    fn frame(id: u32) -> Option<tessera.core.Rect> {
+        let b = nowhere()
+        if Raw.frame(id, mut b) == 0 { .None } else { .Some(b.rect()) }
+    }
+    fn watch_window(id: u32, pid: i32) { Raw.watch_window(id, pid) }
+    fn forget_window(id: u32) { Raw.forget_window(id) }
+    fn raise(id: u32) { Raw.raise(id) }
+    fn press_close(id: u32) { Raw.close_window(id) }
+    fn apply(mut ops: Vec<Op>) { Raw.apply(mut ops) }
+    fn read_later(ids: Vec<u32>) { Raw.read_later(ids) }
+
+    fn monitors() -> Vec<Monitor> {
+        let out: Vec<Monitor> = Vec.filled(32, Monitor { usable: nowhere(), full: nowhere(), builtin: 0 })
+        let n = Raw.displays(mut out)
+        out.truncate(n)
+        out
+    }
+    fn pointer() -> Pointer {
+        let p = Pointer { x: 0.0, y: 0.0, buttons: 0 }
+        Raw.pointer(mut p)
+        p
+    }
+    fn warp(x: f64, y: f64) { Raw.warp(x, y) }
+    fn on_screen() -> Vec<Listed> {
+        let out: Vec<Listed> = Vec.filled(1024, Listed { id: 0, pid: 0, layer: 0, spare: 0, alpha: 0.0, box: nowhere() })
+        let n = Raw.on_screen(mut out)
+        out.truncate(n)
+        out
+    }
+
+    fn hotkey(code: u32, mods: u32, at: u64) -> bool { Raw.hotkey(code, mods, at.to_u32()) != 0 }
+    fn clear_hotkeys() { Raw.clear_hotkeys() }
+
+    fn border(id: u32, rect: tessera.core.Rect, width: f64, radius: f64, rgba: u32) {
+        Raw.border(id, Box.of(rect), width, radius, rgba)
+    }
+    fn border_above(id: u32) { Raw.border_above(id) }
+    fn border_hide(id: u32) { Raw.border_hide(id) }
+    fn border_drop(id: u32) { Raw.border_drop(id) }
+
+    fn status(lines: str, tip: str) { Raw.status(lines, tip) }
+    fn hide_status() { Raw.hide_status() }
+    fn menu(lines: str) -> Option<u64> {
+        let at = Raw.menu(lines)
+        if at < 0 { .None } else { .Some(at.to_u64()) }
+    }
+
+    fn bundle_running(id: str) -> bool { Raw.bundle_running(id) != 0 }
+    fn process_running(name: str) -> bool { Raw.process_running(name) != 0 }
+    fn spawn(args: Vec<str>) -> bool { Raw.spawn(std.text.join(args, "\0")) == 0 }
+    fn pid() -> i32 { Raw.pid() }
+    fn parent() -> i32 { Raw.parent() }
+    fn program_folder() -> str {
+        let b = Vec.zeroed_u8(TEXT)
+        let n = Raw.folder(0, mut b)
+        text_of(mut b, n)
+    }
+    fn temporary_folder() -> str {
+        let b = Vec.zeroed_u8(TEXT)
+        let n = Raw.folder(1, mut b)
+        text_of(mut b, n)
+    }
+}

@@ -1,0 +1,82 @@
+/// The commented starter file that `tessera config init` writes.
+namespace tessera.core
+
+pub fn template() -> str {
+    r##"# Tessera config. Reloads automatically when saved (or run `tessera reload`).
+# Anything left out uses the default. Check it with `tessera config check`.
+
+mod = "alt"                       # what "mod" means below: alt, ctrl, cmd, shift, or combos like "ctrl-alt"
+terminal = "open -na Terminal"    # used by "exec $terminal"
+workspaces = ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
+mouse-follows-focus = false       # move the pointer to the window you focus with the keyboard
+focus-follows-mouse = false       # focus the window under the pointer
+drag-to-swap = true               # drag a tiled window onto another to swap them
+status-bar = true
+default-keys = true               # set false to start from an empty keymap
+
+[gaps]
+outer = 8
+inner = 8
+
+[layout]
+# Layouts each workspace cycles through with `layout next`.
+# columns, rows, main-left, main-right, main-top, main-bottom, monocle, grid, centered
+cycle = ["main-left", "main-top", "monocle", "grid"]
+main-ratio = 0.6
+# A workspace's only window gets this share of the screen's width, centred
+# (0.7 = 15% empty on each side). 1 fills the screen.
+single-window-width = 0.7         # on external displays; the laptop screen is filled
+single-window-on-laptop = false   # true: narrow it on the built-in screen too
+main-count = 1
+
+# Keys: "modifiers-key" = "command". These add to / override the defaults.
+# Modifiers: mod, alt, ctrl, shift, cmd. A range like mod-1..9 binds nine keys; $1 is the number.
+# Run `tessera commands` to list every command. Use "none" to unbind a default.
+[keys]
+# "mod-shift-b" = "exec open -a Safari"
+# "mod-f"       = "layout monocle"
+# "mod-m"       = "none"
+# Workspaces default to ctrl-1..9 (view) and ctrl-shift-1..9 (move a window there).
+# If macOS's "Switch to Desktop N" shortcuts are on, turn them off in System Settings →
+# Keyboard → Keyboard Shortcuts → Mission Control, or rebind here, e.g.:
+# "mod-1..9" = "workspace $1"
+
+# Rules apply to new windows. First match wins. `app` is a bundle id or app name;
+# `title` is a regular expression.
+[[rules]]
+app = "com.apple.systempreferences"
+float = true
+
+[[rules]]
+title = "(Settings|Preferences)$"
+float = true
+
+# [[rules]]
+# app = "Slack"
+# workspace = "9"
+
+# Borders: a coloured outline in the gap around each window, brightest on the focused one.
+# Colours are "#rrggbb" or "#rrggbbaa"; "none" draws nothing. Keep gaps.inner at least
+# twice the width so neighbouring borders do not overlap.
+[borders]
+enabled = false
+width = 3
+radius = 10                       # match the window's corners; 0 for square
+active-color = "#7aa2f7"
+inactive-color = "#414868"        # "none" to outline only the focused window
+# floating-color = "#e0af68"      # unfocused floating windows and scratchpads
+
+# Scratchpads: a window you summon centred on any workspace and dismiss with one key.
+# `command` launches it the first time; the new window (or one matching app/title)
+# becomes the scratchpad. Bind it in [keys]: "mod-grave" = "scratchpad term".
+# [scratchpads.term]
+# command = "open -na Terminal"
+# app = "com.apple.Terminal"
+# width = 0.6                     # fraction of the screen
+# height = 0.6
+#
+# [scratchpads.notes]
+# command = "open -a Notes"
+# app = "Notes"
+"##
+}

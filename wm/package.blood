@@ -1,0 +1,20 @@
+/// `tessera`: the window manager and its command line.
+Package {
+    name: "tessera"
+    src: "."
+    entry: "tessera.main"
+    deps: [
+        Dep { name: "tessera.core" }
+        Dep { name: "regex", source: .Blood }
+    ]
+    // Everything macOS-specific goes through `mac.m`, which decides nothing: it queues events
+    // and does the reads and writes it is told to.
+    ffi: Ffi {
+        symbols: ["tess_*"]
+        macos: Link {
+            c_sources: ["mac.m"]
+            c_flags: ["-fobjc-arc", "-O2", "-Wall"]
+            frameworks: ["AppKit", "ApplicationServices", "Carbon", "QuartzCore"]
+        }
+    }
+}

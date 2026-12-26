@@ -1,0 +1,251 @@
+/// What the settings window shows, and the edits it makes to the config file. An edit changes
+/// only its own line, so comments and everything the window doesn't know about stay.
+namespace tessera.settings
+
+@derive(Copy, Eq, Show)
+pub enum Flag { FocusFollowsMouse, MouseFollowsFocus, DragToSwap, StatusBar, SingleOnLaptop, Borders, OutlineUnfocused }
+
+@derive(Copy, Eq, Show)
+pub enum Amount { MainRatio, SingleWidth, OuterGap, InnerGap, BorderWidth, BorderRadius }
+
+@derive(Copy, Eq, Show)
+pub enum Entry { Terminal, ActiveColor, InactiveColor }
+
+pub struct KeyRow { pub keys: ui.TextField, pub command: ui.TextField }
+
+pub struct Form {
+    pub path: str,
+    /// The config file, with every edit so far.
+    pub text: str,
+    pub s: tessera.core.Settings,
+    pub tab: u64 = 0,
+    pub mod_open: bool = false,
+    pub layout_open: bool = false,
+    pub terminal: ui.TextField,
+    pub active: ui.TextField,
+    pub inactive: ui.TextField,
+    pub rows: Vec<KeyRow> = [],
+    pub keys_changed: bool = false,
+    pub problems: Vec<str> = [],
+    /// Counts edits, so that a delayed save knows whether another edit came after it.
+    pub edits: u64 = 0,
+    pub unsaved: bool = false,
+}
+
+pub fn mods() -> Vec<(str, str)> {
+    [("alt", "Option (alt)"), ("ctrl", "Control"), ("cmd", "Command"), ("ctrl-alt", "Control + Option")]
+}
+
+pub fn layout_title(id: str) -> str {
+    match id {
+        "columns" => "Columns: side by side, full height"
+        "rows" => "Rows: stacked, full width"
+        "main-left" => "Main on the left, others stacked right"
+        "main-right" => "Main on the right"
+        "main-top" => "Main on top, others below"
+        "main-bottom" => "Main at the bottom"
+        "monocle" => "Monocle: one window at a time, full screen"
+        "grid" => "Grid"
+        "centered" => "Centered main, others either side"
+        _ => id.clone()
+    }
+}
+
+priv fn filled(s: str) -> ui.TextField {
+    let f = ui.TextField {}
+    f.set(s)
+    f
+}
+
+priv fn color_text(c: Option<tessera.core.Color>) -> str { if c is .Some(x) { x.to_text() } else { "none" } }
+
+pub fn Form.new(path: str, text: str) -> Form {
+    let f = Form {
+        path: path.clone(), text: text.clone(), s: tessera.core.Settings.defaults()
+        terminal: ui.TextField {}, active: ui.TextField {}, inactive: ui.TextField {}
+    }
+    f.read()
+    let s = f.s
+    f.terminal = filled(s.terminal)
+    f.active = filled(color_text(s.borders.active))
+    f.inactive = filled(if s.borders.inactive.is_some() { color_text(s.borders.inactive) } else { "#414868" })
+    for k in own_keys(text) { f.rows.push(KeyRow { keys: filled(k.0), command: filled(k.1) }) }
+    f
+}
+
+/// Understands the text again after a change.
+priv fn Form.read(mut f: Form) {
+    try {
+        f.s = tessera.core.Settings.parse(f.text)?
+        f.problems = f.s.warnings.clone()
+    } catch {
+        tessera.core.Invalid { message } => f.problems = ["The config file has an error: $message"]
+    }
+}
+
+/// The bindings the user wrote, in order.
+pub fn own_keys(text: str) -> Vec<(str, str)> {
+    let doc = try { toml.parse(text)? } catch { toml.Error { .. } => return [] }
+    let .Some(table) = doc.get_table("keys") else { return [] }
+    let .Table { entries } = table else { return [] }
+    [(e.key.clone(), table.get_str(e.key) ?? "") for e in entries]
+}
+
+priv fn refusal(e: toml.EditError) -> str { "This change can't be made in the config file: $e" }
+
+/// Sets one value, written as TOML.
+pub fn Form.set(mut f: Form, key: str, value: str) {
+    try { f.text = toml.set_value(f.text, key, value)? } catch {
+        e => {
+            f.problems = [refusal(e)]
+            return
+        }
+    }
+    f.unsaved = true
+    f.edits += 1
+    f.read()
+}
+
+pub fn Form.flip(mut f: Form, flag: Flag) {
+    let s = f.s
+    match flag {
+        .FocusFollowsMouse => f.set("focus-follows-mouse", "${!s.focus_follows_mouse}")
+        .MouseFollowsFocus => f.set("mouse-follows-focus", "${!s.mouse_follows_focus}")
+        .DragToSwap => f.set("drag-to-swap", "${!s.drag_to_swap}")
+        .StatusBar => f.set("status-bar", "${!s.status_bar}")
+        .SingleOnLaptop => f.set("layout.single-window-on-laptop", "${!s.single_on_builtin}")
+        .Borders => f.set("borders.enabled", "${!s.borders.enabled}")
+        .OutlineUnfocused => f.set_color("borders.inactive-color", if s.borders.inactive.is_some() { "none" } else { f.inactive.value.clone() })
+    }
+}
+
+/// Two decimals at most, and none for a whole number.
+pub fn short(x: f64) -> str {
+    let n = std.f64.round(x * 100.0).to_i64()
+    if n % 100 == 0 { return "${n / 100}" }
+    let cents = if n % 100 < 10 { "0${n % 100}" } else { "${n % 100}" }
+    "${n / 100}.${if cents.ends_with("0") { cents[0..1].clone() } else { cents }}"
+}
+
+pub fn Form.slide(mut f: Form, a: Amount, to: f64) {
+    let key = match a {
+        .MainRatio => "layout.main-ratio"
+        .SingleWidth => "layout.single-window-width"
+        .OuterGap => "gaps.outer"
+        .InnerGap => "gaps.inner"
+        .BorderWidth => "borders.width"
+        .BorderRadius => "borders.radius"
+    }
+    f.set(key, short(to))
+}
+
+pub fn Form.amount(f: Form, a: Amount) -> f64 {
+    match a {
+        .MainRatio => f.s.main_ratio
+        .SingleWidth => f.s.single_width
+        .OuterGap => f.s.gaps_outer
+        .InnerGap => f.s.gaps_inner
+        .BorderWidth => f.s.borders.width
+        .BorderRadius => f.s.borders.radius
+    }
+}
+
+pub fn Form.set_color(mut f: Form, key: str, value: str) {
+    if value != "none" && tessera.core.Color.parse(value).is_none() {
+        f.problems = ["'$value' is not a colour yet; use #rrggbb or #rrggbbaa"]
+        return
+    }
+    f.set(key, toml.format_toml_string(value))
+}
+
+pub fn Form.typed(mut f: Form, e: Entry, change: ui.FieldChange) {
+    match e {
+        .Terminal => {
+            let _ = f.terminal.apply_change(change)
+            f.set("terminal", toml.format_toml_string(f.terminal.value))
+        }
+        .ActiveColor => {
+            let _ = f.active.apply_change(change)
+            f.set_color("borders.active-color", f.active.value.clone())
+        }
+        .InactiveColor => {
+            let _ = f.inactive.apply_change(change)
+            f.set_color("borders.inactive-color", f.inactive.value.clone())
+        }
+    }
+}
+
+pub fn Form.pick_mod(mut f: Form, i: u64) {
+    f.mod_open = false
+    f.set("mod", toml.format_toml_string(mods()[i].0))
+}
+
+/// Puts a layout first, which makes it the default.
+pub fn Form.pick_layout(mut f: Form, i: u64) {
+    f.layout_open = false
+    let id = tessera.core.layout_names()[i].clone()
+    f.set_cycle([id], f.s.cycle.clone())
+}
+
+/// Adds a layout to those the key cycles through, or takes it out.
+pub fn Form.toggle_layout(mut f: Form, i: u64) {
+    let id = tessera.core.layout_names()[i].clone()
+    let rest = [x.clone() for x in f.s.cycle if x != id]
+    if rest.len() == f.s.cycle.len() { rest.push(id) }
+    if !rest.is_empty() { f.set_cycle(rest, []) }
+}
+
+priv fn Form.set_cycle(mut f: Form, first: Vec<str>, more: Vec<str>) {
+    let all = first.clone()
+    for m in more { if !all.contains(m) { all.push(m.clone()) } }
+    f.set("layout.cycle", "[${std.text.join([toml.format_toml_string(x) for x in all], ", ")}]")
+}
+
+/// Writes the rows that changed, and removes the ones that are gone.
+pub fn Form.apply_keys(mut f: Form) {
+    let wanted: Vec<(str, str)> = []
+    for r in f.rows {
+        let k = r.keys.value.trim()
+        if !k.is_empty() { wanted.push((k, r.command.value.trim())) }
+    }
+    let old = own_keys(f.text)
+    for o in old {
+        if (wanted.any { w => w.0 == o.0 }) { continue }
+        try { f.text = toml.delete_path(f.text, "keys.${toml.format_toml_string(o.0)}")? } catch { e => f.problems = [refusal(e)] }
+    }
+    for w in wanted {
+        if !(old.any { o => o == w }) { f.set("keys.${toml.format_toml_string(w.0)}", toml.format_toml_string(w.1)) }
+    }
+    f.keys_changed = false
+    f.unsaved = true
+    f.edits += 1
+    f.read()
+}
+
+/// Where a config that is a link really lives, so that saving doesn't replace the link.
+priv fn real_file(path: str) -> str needs { std.sys.Fs } {
+    let at = path.clone()
+    for _ in 0..8u64 {
+        let to = try { std.sys.Fs.read_link(at)? } catch { std.sys.IoError { .. } => return at }
+        at = if to.starts_with("/") { to } else { "${at[0..(at.rfind("/") ?? 0)]}/$to" }
+    }
+    at
+}
+
+priv fn make_folders(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() || std.sys.Fs.exists(path)? { return }
+    make_folders(path[0..path.rfind("/") ?? 0].clone())?
+    std.sys.Fs.create_dir(path)?
+}
+
+pub fn Form.save(mut f: Form) needs { std.sys.Fs } {
+    if !f.unsaved { return }
+    try {
+        let file = real_file(f.path)
+        make_folders(file[0..file.rfind("/") ?? 0].clone())?
+        std.sys.Fs.write_atomic(file, f.text)?
+        f.unsaved = false
+    } catch {
+        std.sys.IoError { kind, .. } => f.problems = ["could not save: $kind"]
+    }
+}

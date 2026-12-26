@@ -1,16 +1,13 @@
 #!/bin/sh
-# Build TesseraWM.app. macOS grants Accessibility permission per app bundle, so a real
+# Package build/tessera and build/tessera-settings (from `make build`) as TesseraWM.app. macOS grants Accessibility permission per app bundle, so a real
 # bundle with a stable identifier is much nicer than running the bare binary.
 set -eu
 cd "$(dirname "$0")/.."
 DEST="${1:-$HOME/Applications}"
 APP="$DEST/TesseraWM.app"
 
-swift build -c release --product tessera
-BIN="$(swift build -c release --product tessera --show-bin-path)/tessera"
-
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN" "$APP/Contents/MacOS/tessera"
+cp build/tessera build/tessera-settings "$APP/Contents/MacOS/"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -43,5 +40,6 @@ fi
 IDENTITY="${IDENTITY:--}"
 [ "$IDENTITY" = "-" ] && echo "signing ad-hoc: macOS will ask for Accessibility again after each rebuild" \
                      || echo "signing with: $IDENTITY"
+codesign --force --sign "$IDENTITY" --identifier dev.tessera.wm.settings "$APP/Contents/MacOS/tessera-settings"
 codesign --force --sign "$IDENTITY" --identifier dev.tessera.wm "$APP"
 echo "built $APP"

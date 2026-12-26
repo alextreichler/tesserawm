@@ -1,0 +1,47 @@
+namespace tessera.bench
+
+fn time_it(name: str, rounds: u64, body: () -> ()) needs { std.sys.Stdio } {
+    for _ in 0..1000u64 { body() }  // warm up
+    let start = std.perf.now_ns()
+    for _ in 0..rounds { body() }
+    let us = (std.perf.now_ns() - start).to_f64() / rounds.to_f64() / 1000.0
+    let hundredths = std.f64.round(us * 100.0).to_u64()
+    let cents = hundredths % 100
+    let label = "$name${std.text.repeat(" ", if name.len() < 44 { 44 - name.len() } else { 0 })}"
+    let _ = try std.sys.Stdio.write_out("$label ${hundredths / 100}.${if cents < 10 { "0" } else { "" }}$cents us/op\n")
+}
+
+priv fn tags() -> Vec<str> { ["$i" for i in 1..=9u64] }
+
+priv fn layout(id: str) -> tessera.core.Layout {
+    let gap = if id == "monocle" { 0.0 } else { 8.0 }
+    tessera.core.Layout { id: id.clone(), tiler: tessera.core.Tiler.named(id, 1, 0.6) ?? tessera.core.Tiler.main(.Left, 1, 0.6), outer: gap, inner: gap }
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let screens = [tessera.core.Rect.new(0.0, 25.0, 3008.0, 1667.0), tessera.core.Rect.new(3008.0, 0.0, 2560.0, 1415.0)]
+        let sink: u64 = 0
+        for windows in [10u64, 50, 200] {
+            let s = tessera.core.StackSet.new(tags(), tessera.core.Layouts.new([layout("main-left"), layout("monocle"), layout("grid")]),
+                [tessera.core.Display { area: r } for r in screens])
+            for i in 0..windows { s.insert((i + 1).to_u32(), .Some("${i % 9 + 1}"), i % 7 == 0) }
+            time_it("plan() $windows windows, 9 workspaces, 2 screens", 100_000) { sink += s.plan().place.len() }
+            time_it("focusDown + plan() $windows windows", 100_000) {
+                s.edit_current { mut st => st.move_focus(.Down) }
+                sink += s.plan().place.len()
+            }
+            time_it("focusTag + plan() $windows windows", 100_000) {
+                s.focus_tag("${sink % 9 + 1}")
+                sink += s.plan().hide.len()
+            }
+        }
+        let all = tessera.core.Layouts.new([layout("main-left"), layout("monocle")])
+        time_it("layout MainAndStack+Gaps n=5 via LayoutStack", 1_000_000) { sink += all.current().arrange(5, screens[0]).len() }
+        let direct = tessera.core.Tiler.main(.Left, 1, 0.6)
+        time_it("layout MainAndStack n=5 direct", 1_000_000) { sink += direct.arrange(5, screens[0]).len() }
+        let empty = tessera.core.StackSet.new(tags(), tessera.core.Layouts.new([layout("main-left")]), [tessera.core.Display { area: screens[0] }])
+        time_it("plan() empty 9 workspaces", 1_000_000) { sink += empty.plan().place.len() }
+        if sink == 42 { let _ = try std.sys.Stdio.write_out("\n") }
+    }
+}

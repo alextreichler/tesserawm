@@ -1,0 +1,988 @@
+/// The window manager: owns the model, follows what happens on the Mac, and keeps the screen
+/// in line with the model.
+///
+/// Events only change the model and mark it dirty. Once nothing more is pending, one refresh
+/// computes a plan and writes only what differs from what is already on screen.
+namespace tessera
+
+pub bundle Outside = { Mac, std.sys.Stdio, std.sys.Fs }
+
+pub struct Window {
+    pub pid: i32,
+    pub facts: Facts,
+    /// Dialogs and windows whose size is fixed float unless a rule says otherwise.
+    pub floats: bool,
+    /// The frame we last wrote. `.None` makes the next refresh write it again.
+    pub frame: Option<tessera.core.Rect> = .None,
+    /// Off screen, because its workspace is hidden.
+    pub parked: bool = false,
+    /// Where a floating window was before it was parked.
+    pub floated_at: Option<tessera.core.Rect> = .None,
+    /// Where the window really is: apps round sizes. Kept only while borders are on.
+    pub actual: Option<tessera.core.Rect> = .None,
+    pub wrote_at: u64 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Drag { pub id: u32, pub resized: bool }
+
+/// Something to do when a timer goes off.
+@derive(Copy, Eq, Show)
+pub enum Later {
+    Observe { pid: i32, adopting: bool, attempt: u32 },
+    Track { id: u32, pid: i32, adopting: bool, attempt: u32 },
+    CheckBorders,
+    CheckPointer,
+    CheckConfig,
+    CheckDrag,
+    /// An `exec --wait` client has waited long enough.
+    GiveUp { fd: i32 },
+}
+
+@derive(Copy)
+priv struct Outline { rect: tessera.core.Rect, rgba: u32, stale: bool }
+
+pub struct Subscriber { pub fd: i32, pub events: Vec<str> }
+
+/// What subscribers are told about, to compare one refresh with the next.
+@derive(Eq)
+pub struct Moment { pub focused: Option<u32>, pub workspace: str, pub visible: Vec<str>, pub layout: str }
+
+pub struct Wm {
+    pub config: Config,
+    pub path: str,
+    /// Manage only this app (a bundle id): a trial next to another window manager.
+    pub only: str = "",
+    /// The config file as last read, to tell whether it changed.
+    priv config_text: Option<str> = .None,
+    /// Why the last reload was refused.
+    priv config_error: Option<str> = .None,
+    pub state: tessera.core.StackSet,
+    pub apps: Map<i32, Vec<u32>>,
+    pub windows: Map<u32, Window>,
+    /// Minimized, or their app is hidden: known, but out of the model. The workspace to return to.
+    pub dormant: Map<u32, str>,
+    priv later: Map<u32, Later>,
+    priv token: u32 = 0,
+    pub dirty: bool = false,
+    pub quitting: bool = false,
+    pub focused: Option<u32> = .None,
+    priv raised: Vec<u32> = [],
+    pub drag: Option<Drag> = .None,
+    /// Until then, focus landing on a hidden window is macOS's doing and not the user's.
+    priv quiet_until: u64 = 0,
+    priv shown: Option<u64> = .None,
+    pub plan: tessera.core.Plan,
+    priv pending_pads: Map<str, u64>,
+    priv outlines: Map<u32, Outline>,
+    priv outlined: Option<u32> = .None,
+    priv check: Set<u32>,
+    priv hover_at: u64 = 0,
+    priv hover_pending: bool = false,
+    priv status: str = "",
+    pub stats: Stats,
+    pub incoming: Map<i32, std.bytes.Bytes>,
+    pub subscribers: Vec<Subscriber> = [],
+    pub waiting: Vec<i32> = [],
+    pub moment: Option<Moment> = .None,
+}
+
+priv const SECOND: u64 = 1_000_000_000
+
+priv fn displays() -> Vec<tessera.core.Display> needs { Mac } {
+    let out = [tessera.core.Display { area: m.usable.rect(), builtin: m.builtin != 0 } for m in Mac.monitors()]
+    if out.is_empty() { out.push(tessera.core.Display { area: tessera.core.Rect.new(0.0, 0.0, 1440.0, 900.0) }) }
+    out.sort_by { a, b => if a.area.x < b.area.x || (a.area.x == b.area.x && a.area.y < b.area.y) { .Less } else if a.area == b.area { .Equal } else { .Greater } }
+    out
+}
+
+pub fn Wm.new(move config: Config, path: str) -> Wm needs { Mac } {
+    let state = tessera.core.StackSet.new(config.settings.workspaces, config.settings.layouts(), displays())
+    let wm = Wm {
+        config: move config, path: path.clone(), state: move state
+        apps: Map.new(), windows: Map.new(), dormant: Map.new(), later: Map.new()
+        plan: tessera.core.Plan {}, pending_pads: Map.new(), outlines: Map.new(), check: Set.new()
+        stats: Stats.new(), incoming: Map.new()
+    }
+    wm.share_settings()
+    wm
+}
+
+pub fn log(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("tessera: $s") }
+
+pub fn Wm.wait_for_window(mut wm: Wm, fd: i32) needs { Mac } { wm.after(10000, .GiveUp { fd }) }
+
+priv fn Wm.after(mut wm: Wm, ms: u32, what: Later) needs { Mac } {
+    wm.token = if wm.token == std.u32.MAX { 1 } else { wm.token + 1 }
+    wm.later.insert(wm.token, what)
+    Mac.timer(ms, wm.token)
+}
+
+/// Gives the model the settings it needs.
+priv fn Wm.share_settings(mut wm: Wm) {
+    let sizes: Map<str, tessera.core.PadSize> = Map.new()
+    for p in wm.config.pads { sizes.insert(p.spec.name.clone(), p.spec.size) }
+    wm.state.define_pads(move sizes)
+    wm.state.single_width = wm.config.settings.single_width
+    wm.state.single_on_builtin = wm.config.settings.single_on_builtin
+}
+
+// Starting and stopping
+
+/// Takes over the windows that are already open.
+pub fn Wm.start(mut wm: Wm) needs { Outside } {
+    wm.config_text = read_config(wm.path)
+    wm.watch_config()
+    wm.bind_keys()
+    Mac.watch_apps()
+    Mac.watch_pointer(wm.config.settings.focus_follows_mouse)
+    for pid in Mac.apps() { wm.observe(pid, true, 0) }
+    if Mac.focused_window(Mac.frontmost()) is .Some(id) {
+        if wm.state.contains(id) {
+            wm.state.note_focused(id)
+            wm.focused = .Some(id)
+        }
+    }
+    wm.refresh()
+    log("managing ${wm.state.window_count()} windows on ${wm.state.screens.len()} screen(s)")
+}
+
+/// Brings every parked window back on screen, so that none is lost when we stop.
+pub fn Wm.stop(mut wm: Wm) needs { Mac } {
+    let home = wm.state.screens[0].area
+    let ops: Vec<Op> = []
+    wm.windows.for_each { id, w => if w.parked {
+        let off = (ops.len() % 10).to_f64() * 30.0
+        ops.push(Op { id, pid: w.pid, does: DO_POSITION, ok: 0, box: Box { x: home.x + 40.0 + off, y: home.y + 40.0 + off, w: 0.0, h: 0.0 } })
+    } }
+    ops.sort_by_key { o => o.pid }
+    Mac.apply(mut ops)
+    Mac.clear_hotkeys()
+}
+
+priv fn Wm.bind_keys(mut wm: Wm) needs { Outside } {
+    Mac.clear_hotkeys()
+    let taken: Vec<str> = []
+    for i in 0..wm.config.settings.keys.len() {
+        let c = wm.config.settings.keys[i].chord.clone()
+        if !Mac.hotkey(c.code, c.mods, i) { taken.push(c.to_text()) }
+    }
+    if taken.is_empty() { return }
+    let m = "key(s) could not be registered: ${std.text.join(taken, ", ")}"
+    log("warning: $m")
+    wm.config.warnings.push(m)
+}
+
+// Commands
+
+/// Runs one command. If it doesn't apply, it fails and changes nothing.
+pub fn Wm.perform(mut wm: Wm, inv: tessera.core.Invocation) needs { Outside } fails { tessera.core.Invalid } {
+    let s = wm.state.clone()
+    let effect = s.apply(inv)?
+    wm.state = move s
+    wm.dirty = true
+    if effect is .Some(e) { wm.run(e)? }
+}
+
+pub fn Wm.run(mut wm: Wm, e: tessera.core.Effect) needs { Outside } fails { tessera.core.Invalid } {
+    match e {
+        .Close { id } => Mac.press_close(id)
+        .LaunchPad { name } => wm.launch_pad(name)?
+        .Exec { command, .. } => shell(command)
+        .Reload => wm.reload()?
+        .Retile => wm.rescan()
+        .Quit => { wm.quitting = true }
+    }
+}
+
+pub fn shell(command: str) needs { Mac, std.sys.Stdio } {
+    if !Mac.spawn(["/bin/sh", "-c", command.clone()]) { log("exec failed: $command") }
+}
+
+priv fn Wm.launch_pad(mut wm: Wm, name: str) needs { Outside } fails { tessera.core.Invalid } {
+    for p in wm.config.pads {
+        if p.spec.name != name { continue }
+        let .Some(command) = p.spec.command else {
+            fail tessera.core.Invalid { message: "scratchpad '$name' has no window yet and no command to launch one; focus a window and run `scratchpad claim $name`" }
+        }
+        wm.pending_pads.insert(name.clone(), Mac.now_ns() + 10 * SECOND)
+        shell(command)
+        return
+    }
+}
+
+/// Reads the config file again. If it's broken, the current settings stay in use.
+pub fn Wm.reload(mut wm: Wm) needs { Outside } fails { tessera.core.Invalid } {
+    wm.config_text = read_config(wm.path)
+    let next = try { Config.load(wm.path)? } catch {
+        tessera.core.Invalid { message } => {
+            wm.config_error = .Some("config error: $message")
+            log("config error, keeping the previous config: $message")
+            wm.dirty = true
+            fail tessera.core.Invalid { message: "config error in ${wm.path}: $message" }
+        }
+    }
+    wm.config_error = .None
+    if next.settings.workspaces != wm.config.settings.workspaces {
+        next.warnings.push("workspaces changed: restart Tessera to apply them")
+        next.settings.workspaces = wm.config.settings.workspaces.clone()
+    }
+    let same_layouts = layout_key(next.settings) == layout_key(wm.config.settings)
+    wm.config = move next
+    wm.share_settings()
+    if !same_layouts {
+        wm.state.set_layouts(wm.config.settings.layouts())
+        wm.rewrite_all()
+    }
+    wm.outlines.for_each_mut { _id, mut o => o.stale = true }
+    wm.outlined = .None
+    Mac.watch_pointer(wm.config.settings.focus_follows_mouse)
+    wm.bind_keys()
+    for w in wm.config.warnings { log("config: $w") }
+    log("config reloaded from ${wm.path}")
+    wm.dirty = true
+}
+
+priv fn layout_key(s: tessera.core.Settings) -> str {
+    "${std.text.join(s.cycle, ",")}|${s.main_ratio}|${s.main_count}|${s.gaps_outer}|${s.gaps_inner}"
+}
+
+priv fn Wm.rewrite_all(mut wm: Wm) { wm.windows.for_each_mut { _id, mut w => w.frame = .None } }
+
+/// Looks for windows we missed, and writes every frame again.
+priv fn Wm.rescan(mut wm: Wm) needs { Outside } {
+    for pid in wm.apps.keys() { for id in Mac.windows_of(pid) { wm.track(id, pid, false, 0) } }
+    wm.rewrite_all()
+    wm.raised = []
+    wm.dirty = true
+}
+
+/// The contents, so that a symlinked config works. Reading a small file is cheap enough.
+priv fn read_config(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+}
+
+/// Watches the folder too, because editors usually save by renaming a new file over the old one.
+priv fn Wm.watch_config(wm: Wm) needs { Mac } {
+    let slash = wm.path.rfind("/") ?? 0
+    Mac.watch_files([wm.path[0..slash].clone(), wm.path.clone()])
+}
+
+priv fn Wm.check_config(mut wm: Wm) needs { Outside } {
+    let now = read_config(wm.path)
+    if now != wm.config_text {
+        wm.config_text = now.clone()
+        if now.is_some() { let _ = try wm.reload() }
+    }
+    wm.watch_config()  // the file may be another one now
+}
+
+// Events
+
+pub fn Wm.handle(mut wm: Wm, e: Event) needs { Outside } {
+    match e {
+        .AppOpened { pid } => wm.observe(pid, false, 0)
+        .AppGone { pid } => wm.forget_app(pid)
+        .AppHidden { pid } => wm.app_hidden(pid)
+        .AppShown { pid } => wm.app_shown(pid)
+        .AppActive { pid } => if wm.apps.contains(pid) {
+            if Mac.focused_window(pid) is .Some(id) { wm.user_focused(id) }
+        }
+        .ScreensChanged => {
+            wm.state.set_screens(displays())
+            wm.rewrite_all()
+            wm.dirty = true
+        }
+        .WindowOpened { id, pid } => wm.track(id, pid, false, 0)
+        .WindowFocused { id } => wm.user_focused(id)
+        .WindowGone { id } => wm.untrack(id)
+        .WindowMinimized { id } => if wm.state.remove(id) is .Some(tag) {
+            wm.dormant.insert(id, tag.clone())
+            wm.dirty = true
+        }
+        .WindowRestored { id } => if wm.wake(id) { wm.state.focus_window(id) }
+        .WindowMoved { id } => wm.window_moved(id, false)
+        .WindowResized { id } => wm.window_moved(id, true)
+        .Key { at } => wm.key(at)
+        .Timer { token } => {
+            let what = wm.later.get_cloned(token)
+            let _ = wm.later.remove(token)
+            if what is .Some(w) { wm.due(w) }
+        }
+        .Readable { .. } => ()  // the main loop serves the socket
+        .FileChanged => wm.after(150, .CheckConfig)  // editors often write in several steps
+        .MenuClicked => wm.show_menu()
+        .PointerMoved => wm.pointer_moved()
+        .Frame { id, rect } => wm.frame_read(id, rect)
+        .Quit => { wm.quitting = true }
+    }
+}
+
+priv fn Wm.due(mut wm: Wm, what: Later) needs { Outside } {
+    match what {
+        .Observe { pid, adopting, attempt } => wm.observe(pid, adopting, attempt)
+        .Track { id, pid, adopting, attempt } => wm.track(id, pid, adopting, attempt)
+        .CheckBorders => {
+            let ids = wm.check.items_view().to_vec()
+            wm.check = Set.new()
+            Mac.read_later(ids)
+        }
+        .CheckPointer => {
+            wm.hover_pending = false
+            wm.pointer_moved()
+        }
+        .CheckConfig => wm.check_config()
+        .CheckDrag => if wm.drag.is_some() {
+            if Mac.pointer().buttons & 1 == 0 { wm.finish_drag() } else { wm.after(16, .CheckDrag) }
+        }
+        .GiveUp { fd } => if wm.waiting.contains(fd) {
+            wm.waiting.retain { x => x != fd }
+            finish(fd, failure("no new window appeared within 10s"))
+        }
+    }
+}
+
+priv fn Wm.key(mut wm: Wm, at: u64) needs { Outside } {
+    if at >= wm.config.settings.keys.len() { return }
+    let b = wm.config.settings.keys[at].clone()
+    try { wm.perform(b.command)? } catch { tessera.core.Invalid { message } => log("${b.chord.to_text()}: $message") }
+    if wm.dirty && !wm.quitting { wm.refresh() }  // act on a key now, before anything else that's pending
+}
+
+// Apps
+
+/// `adopting`: the app was running before us, so its windows stay on the screen they're on.
+priv fn Wm.observe(mut wm: Wm, pid: i32, adopting: bool, attempt: u32) needs { Outside } {
+    if wm.apps.contains(pid) { return }
+    if !wm.only.is_empty() && Mac.bundle_id(pid) != .Some(wm.only.clone()) { return }
+    match Mac.observe(pid) {
+        .No => return
+        .NotReady => {
+            // A freshly launched app often doesn't answer yet: try again, waiting longer each time.
+            if attempt < 6 { wm.after(50 << attempt, .Observe { pid, adopting, attempt: attempt + 1 }) }
+            return
+        }
+        .Yes => ()
+    }
+    wm.apps.insert(pid, [])
+    for id in Mac.windows_of(pid) { wm.track(id, pid, adopting, 0) }
+    wm.dirty = true
+}
+
+priv fn Wm.forget_app(mut wm: Wm, pid: i32) needs { Outside } {
+    let ids = wm.apps.get_cloned(pid) ?? []
+    for id in ids { wm.untrack(id) }
+    if wm.apps.remove(pid).is_some() { wm.dirty = true }
+    Mac.forget_app(pid)
+}
+
+priv fn Wm.app_hidden(mut wm: Wm, pid: i32) {
+    for id in wm.apps.get_cloned(pid) ?? [] {
+        if wm.state.stashed.contains(id) { continue }
+        if wm.state.remove(id) is .Some(tag) { wm.dormant.insert(id, tag.clone()) }
+    }
+    wm.dirty = true
+}
+
+priv fn Wm.app_shown(mut wm: Wm, pid: i32) {
+    for id in wm.apps.get_cloned(pid) ?? [] { let _ = wm.wake(id) }
+}
+
+/// Puts a minimized or hidden window back in the model.
+priv fn Wm.wake(mut wm: Wm, id: u32) -> bool {
+    let .Some(tag) = wm.dormant.get_cloned(id) else { return false }
+    let _ = wm.dormant.remove(id)
+    let floating = false
+    wm.windows.modify(id) { mut w =>
+        w.frame = .None
+        floating = w.floats
+    }
+    wm.state.insert(id, .Some(tag), floating)
+    wm.dirty = true
+    true
+}
+
+// Windows
+
+/// Starts managing a window, if it's one to manage.
+priv fn Wm.track(mut wm: Wm, id: u32, pid: i32, adopting: bool, attempt: u32) needs { Outside } {
+    if wm.windows.contains(id) || !wm.apps.contains(pid) { return }
+    if Mac.role(id) != "AXWindow" { return Mac.forget_window(id) }
+    let subrole = Mac.subrole(id)
+    if subrole.is_empty() || subrole == "AXUnknown" {
+        // Some apps say what kind of window it is a moment after opening it.
+        if attempt < 3 { wm.after(50, .Track { id, pid, adopting, attempt: attempt + 1 }) } else { Mac.forget_window(id) }
+        return
+    }
+    if subrole != "AXStandardWindow" && subrole != "AXDialog" { return Mac.forget_window(id) }
+    let traits = Mac.traits(id)
+    if traits.full_screen { return Mac.forget_window(id) }  // it has a Space of its own
+    let at = Mac.frame(id)
+    // A window over a whole display, menu bar included, is an overlay, such as a screenshot
+    // tool's selection. Tiling it would break what it's for.
+    if at is .Some(f) { if covers_display(f) { return Mac.forget_window(id) } }
+
+    let name = Mac.app_name(pid)
+    let bundle = Mac.bundle_id(pid)
+    let facts = Facts { app: if name.is_empty() { bundle.clone() ?? "pid $pid" } else { name }, bundle, title: Mac.title(id) }
+    let floats = subrole == "AXDialog" || !traits.resizable
+    let pad = wm.pad_for(facts)
+    let decision = wm.config.decide(facts, floats)
+    if pad.is_some() { decision = .Manage { float: true, on: .None } }
+    let .Manage { float, on } = decision else { return Mac.forget_window(id) }
+
+    Mac.watch_window(id, pid)
+    wm.windows.insert(id, Window { pid, facts, floats, frame: if float { at } else { .None } })
+    wm.apps.modify(pid) { mut ids => ids.push(id) }
+    if traits.minimized {
+        wm.dormant.insert(id, on.clone() ?? wm.state.current().tag.clone())
+        return
+    }
+    let tag = on.clone()
+    if tag.is_none() && adopting && pad.is_none() {
+        if at is .Some(f) {
+            if wm.state.screen_at(f.mid_x(), f.mid_y()) is .Some(s) { tag = .Some(wm.state.workspaces[wm.state.screens[s].workspace].tag.clone()) }
+        }
+    }
+    wm.state.insert(id, tag, float)
+    if pad is .Some(p) {
+        let _ = wm.pending_pads.remove(p)
+        wm.state.claim_pad(p, id)
+        if adopting { let _ = wm.state.toggle_pad(p) }  // starts hidden
+    }
+    wm.appeared(id)
+    wm.dirty = true
+}
+
+priv fn covers_display(f: tessera.core.Rect) -> bool needs { Mac } {
+    Mac.monitors().any { m =>
+        f.x <= m.full.x + 1.0 && f.y <= m.full.y + 1.0
+            && f.max_x() >= m.full.x + m.full.w - 1.0 && f.max_y() >= m.full.y + m.full.h - 1.0
+    }
+}
+
+priv fn Wm.pad_for(wm: Wm, facts: Facts) -> Option<str> needs { Mac } {
+    let now = Mac.now_ns()
+    for p in wm.config.pads {
+        if wm.state.pads.contains(p.spec.name) { continue }
+        let launched = (wm.pending_pads.get_cloned(p.spec.name) ?? 0) > now
+        if p.claims(facts, launched) { return .Some(p.spec.name.clone()) }
+    }
+    .None
+}
+
+priv fn Wm.untrack(mut wm: Wm, id: u32) needs { Outside } {
+    let .Some(w) = wm.windows.get_view(id) else { return }
+    let pid = w.pid
+    let _ = wm.windows.remove(id)
+    wm.apps.modify(pid) { mut ids => ids.retain { x => x != id } }
+    let _ = wm.dormant.remove(id)
+    let _ = wm.state.remove(id)
+    let _ = wm.outlines.remove(id)
+    let _ = wm.check.remove(id)
+    Mac.border_drop(id)
+    Mac.forget_window(id)
+    wm.quiet_until = Mac.now_ns() + SECOND / 2
+    if wm.focused == .Some(id) { wm.focused = .None }
+    if wm.drag is .Some(d) { if d.id == id { wm.drag = .None } }
+    wm.tell("window-removed", object([("event", text("window-removed")), ("id", number(id.to_u64()))]))
+    wm.dirty = true
+}
+
+/// The user focused a window by a click, Cmd-Tab or the Dock, or macOS picked one.
+priv fn Wm.user_focused(mut wm: Wm, id: u32) needs { Outside } {
+    if !wm.state.contains(id) || wm.focused == .Some(id) { return }
+    wm.focused = .Some(id)
+    wm.dirty = true
+    wm.state.record_focus(id)
+    if wm.state.is_visible(id) {
+        wm.state.note_focused(id)
+    } else if Mac.now_ns() < wm.quiet_until {
+        // macOS picks a new front app after a window closes or a workspace changes. The
+        // refresh puts focus back on this workspace.
+        return
+    } else {
+        // The user picked a window on a hidden workspace: go there.
+        wm.state.focus_window(id)
+    }
+    if wm.config.settings.mouse_follows_focus { wm.warp_to(id) }
+}
+
+/// Puts the pointer in the middle of a window, unless it's already over it.
+priv fn Wm.warp_to(wm: Wm, id: u32) needs { Mac } {
+    let .Some(w) = wm.windows.get_view(id) else { return }
+    let at = if w.actual.is_some() { w.actual } else if w.frame.is_some() { w.frame } else { Mac.frame(id) }
+    let .Some(f) = at else { return }
+    let p = Mac.pointer()
+    if !f.contains(p.x, p.y) { Mac.warp(f.mid_x(), f.mid_y()) }
+}
+
+// Dragging
+
+priv fn Wm.window_moved(mut wm: Wm, id: u32, resized: bool) needs { Outside } {
+    let .Some(w) = wm.windows.get_view(id) else { return }
+    let parked = w.parked
+    let wrote_at = w.wrote_at
+    let buttons = Mac.pointer().buttons
+    // Our own writes also send these. Only a held mouse button means the user.
+    if buttons & 1 != 0 && wm.state.contains(id) && !wm.state.is_floating(id) {
+        if wm.drag is .Some(d) {
+            if resized && !d.resized { wm.drag = .Some(Drag { id: d.id, resized: true }) }
+        } else {
+            wm.drag = .Some(Drag { id, resized })
+            wm.after(16, .CheckDrag)
+        }
+    }
+    if !wm.config.settings.borders.enabled || parked { return }
+    if wm.dragging(id) {
+        Mac.border_hide(id)
+        let _ = wm.outlines.remove(id)
+    } else if buttons == 0 && Mac.now_ns() - wrote_at < 300_000_000 {
+        // Most likely the echo of our own write. The app may still settle on a slightly
+        // different size, so look once, later, in the background.
+        if wm.check.is_empty() { wm.after(150, .CheckBorders) }
+        let _ = wm.check.insert(id)
+    } else if Mac.frame(id) is .Some(f) {
+        wm.frame_read(id, f)
+    }
+}
+
+priv fn Wm.dragging(wm: Wm, id: u32) -> bool {
+    if wm.drag is .Some(d) { d.id == id } else { false }
+}
+
+priv fn Wm.finish_drag(mut wm: Wm) needs { Outside } {
+    let .Some(d) = wm.drag else { return }
+    wm.drag = .None
+    wm.dirty = true
+    wm.unwrite(d.id)  // it snaps back unless something below moves it
+    if !wm.state.contains(d.id) { return }
+    if d.resized {
+        // Keep the new size, and fit the other windows around it.
+        let .Some(f) = Mac.frame(d.id) else { return }
+        let .Some(s) = wm.state.screen_at(f.mid_x(), f.mid_y()) else { return }
+        wm.state.resized(d.id, f.w, f.h, wm.state.screens[s].area)
+        return
+    }
+    if !wm.config.settings.drag_to_swap { return }
+    let p = Mac.pointer()
+    for place in wm.state.plan().place {
+        if place.id != d.id && place.rect.contains(p.x, p.y) {
+            wm.unwrite(place.id)
+            wm.state.swap(d.id, place.id)
+            return
+        }
+    }
+    let .Some(s) = wm.state.screen_at(p.x, p.y) else { return }
+    let tag = wm.state.workspaces[wm.state.screens[s].workspace].tag.clone()
+    if wm.state.tag_of(d.id) != .Some(tag.clone()) {
+        wm.state.move_to_tag(d.id, tag)
+        wm.state.focus_window(d.id)
+    }
+}
+
+priv fn Wm.unwrite(mut wm: Wm, id: u32) { let _ = wm.windows.modify(id) { mut w => w.frame = .None } }
+
+// Focus follows mouse
+
+/// Runs on every pointer move, so the common cases come first and ask the system nothing.
+priv fn Wm.pointer_moved(mut wm: Wm) needs { Outside } {
+    if !wm.config.settings.focus_follows_mouse || wm.drag.is_some() { return }
+    let p = Mac.pointer()
+    if p.buttons != 0 { return }
+    let .Some(id) = wm.window_at(p.x, p.y) else { return }
+    if wm.focused == .Some(id) || wm.state.focused() == .Some(id) { return }
+    let now = Mac.now_ns()
+    if now - wm.hover_at < SECOND / 10 {
+        // At most ten checks a second. The pointer may stop here, so look again shortly.
+        if !wm.hover_pending {
+            wm.hover_pending = true
+            wm.after(100, .CheckPointer)
+        }
+        return
+    }
+    wm.hover_at = now
+    if !wm.may_hover(id, p.x, p.y) { return }
+    wm.state.note_focused(id)
+    // Focusing raises the window, so put the floating ones back on top of it.
+    if !wm.state.is_floating(id) && !wm.plan.floating.is_empty() { wm.raised = [] }
+    wm.dirty = true
+}
+
+priv fn Wm.window_at(wm: Wm, x: f64, y: f64) -> Option<u32> {
+    let n = wm.plan.floating.len()
+    for i in 0..n {
+        let id = wm.plan.floating[n - 1 - i]
+        if wm.windows.get_view(id) is .Some(w) {
+            let at = if w.actual.is_some() { w.actual } else { w.frame }
+            if at is .Some(f) { if f.contains(x, y) { return .Some(id) } }
+        }
+    }
+    for p in wm.plan.place {
+        let f = p.rect
+        if wm.windows.get_view(p.id) is .Some(w) { f = w.actual ?? f }
+        if f.contains(x, y) { return .Some(p.id) }
+    }
+    .None
+}
+
+/// Is this window what's really under the pointer, and can it take focus without covering a
+/// dialog or a floating window?
+///
+/// Focusing a window brings its app forward, and macOS won't raise windows of apps in the
+/// background, so whatever gets covered stays covered. Hovering leaves such windows alone.
+priv fn Wm.may_hover(wm: Wm, id: u32, x: f64, y: f64) -> bool needs { Mac } {
+    let .Some(target) = wm.windows.get_view(id) else { return false }
+    let pid = target.pid
+    let me = Mac.pid()
+    let floating = wm.state.is_floating(id)
+    let in_front = Mac.frontmost() == pid
+    let layers: Vec<tessera.core.Layer> = []
+    let found = false
+    for w in Mac.on_screen() {  // front to back
+        if w.pid == me || w.alpha <= 0.0 { continue }
+        let r = w.box.rect()
+        let tile = wm.is_tile(w.id)
+        if !found && r.contains(x, y) {
+            // macOS draws some dialogs in a window with another id than the one Accessibility
+            // reports, such as Finder's "Empty Trash?". For those the app has to do.
+            if w.layer != 0 || (w.id != id && !(floating && w.pid == pid && !tile)) { return false }
+            found = true
+            if floating { return true }
+        }
+        if w.layer != 0 { continue }
+        if w.id == id || (w.pid == pid && !in_front && tile) {
+            layers.push(tessera.core.Layer { rect: r, keep_on_top: false })
+        } else if w.pid != pid && !tile && r.w >= 100.0 && r.h >= 60.0 && !wm.is_parked(w) {
+            layers.push(tessera.core.Layer { rect: r, keep_on_top: true })
+        }
+    }
+    found && !tessera.core.would_bury(layers)
+}
+
+priv fn Wm.is_tile(wm: Wm, id: u32) -> bool { !wm.state.is_floating(id) && wm.plan.place.any { p => p.id == id } }
+
+/// Parked on a hidden workspace. A dialog drawn under another id counts if its app has a parked
+/// window and it sits in the parking corner.
+priv fn Wm.is_parked(wm: Wm, w: Listed) -> bool {
+    if wm.windows.get_view(w.id) is .Some(known) { return known.parked }
+    let (x, y) = wm.parking()
+    if !w.box.rect().contains(x, y) { return false }
+    for id in wm.apps.get_cloned(w.pid) ?? [] {
+        if wm.windows.get_view(id) is .Some(other) { if other.parked { return true } }
+    }
+    false
+}
+
+// Refresh
+
+/// Where hidden windows go: the bottom right corner of the right-most display, with one pixel
+/// left on screen so that macOS doesn't pull them back.
+priv fn Wm.parking(wm: Wm) -> (f64, f64) {
+    let r = wm.state.screens[0].area
+    for s in wm.state.screens { if s.area.max_x() > r.max_x() { r = s.area } }
+    (r.max_x() - 1.0, r.max_y() - 1.0)
+}
+
+/// What an operation is for, to note in the window once it's done.
+@derive(Copy)
+priv enum Step { Place { to: tessera.core.Rect }, Park, Unpark, Focus }
+
+@derive(Copy)
+priv struct Planned { op: Op, step: Step }
+
+/// Brings the screen in line with the model.
+pub fn Wm.refresh(mut wm: Wm) needs { Outside } {
+    wm.dirty = false
+    let clock: Vec<u64> = [Mac.now_ns()]
+    let plan = wm.state.plan()
+    clock.push(Mac.now_ns())
+    let target: Option<u32> = if plan.focus != wm.focused { plan.focus } else { .None }
+    if target is .Some(id) { if !wm.windows.contains(id) { target = .None } }
+    let writes = wm.apply(plan, target)
+    clock.push(Mac.now_ns())
+    let index = wm.state.current_index()
+    if wm.shown != .Some(index) {
+        wm.shown = .Some(index)
+        wm.quiet_until = Mac.now_ns() + SECOND / 2
+    }
+    let restacked = writes > 0
+    if plan.raise != wm.raised {
+        for id in plan.raise { Mac.raise(id) }
+        wm.raised = plan.raise.clone()
+        restacked = true
+    }
+    clock.push(Mac.now_ns())
+    if target is .Some(id) {
+        wm.focused = .Some(id)
+        wm.state.record_focus(id)
+        if wm.config.settings.mouse_follows_focus { wm.warp_to(id) }
+        restacked = true
+    }
+    clock.push(Mac.now_ns())
+    wm.update_borders(plan, restacked)
+    clock.push(Mac.now_ns())
+    wm.plan = move plan
+    wm.update_status()
+    wm.tell_changes()
+    clock.push(Mac.now_ns())
+    wm.stats.record(clock, writes)
+}
+
+/// Writes what the plan changes, and nothing else. Returns how many windows it touched.
+priv fn Wm.apply(mut wm: Wm, plan: tessera.core.Plan, target: Option<u32>) -> u64 needs { Mac } {
+    let work: Vec<Planned> = []
+    let (corner_x, corner_y) = wm.parking()
+    let borders = wm.config.settings.borders.enabled
+    for p in plan.place {
+        let .Some(w) = wm.windows.get_view(p.id) else { continue }
+        if !w.parked { if w.frame is .Some(f) { if f.is_near(p.rect) { continue } } }
+        // A parked window kept its size, so coming back is usually just a move.
+        let from = w.frame
+        if w.parked { if w.frame is .Some(f) { from = .Some(tessera.core.Rect.new(corner_x, corner_y, f.w, f.h)) } }
+        let does = wm.moves(from, p.rect)
+        // An app can round a size but not a position, so only read back after a new size.
+        if borders && (does & DO_SIZE != 0 || w.actual.is_none()) { does |= DO_READ_AFTER }
+        work.push(Planned { op: Op { id: p.id, pid: w.pid, does, ok: 0, box: Box.of(p.rect) }, step: .Place { to: p.rect } })
+    }
+    for id in plan.hide {
+        let .Some(w) = wm.windows.get_view(id) else { continue }
+        if w.parked { continue }
+        let does = if wm.state.is_floating(id) { DO_POSITION | DO_READ_BEFORE } else { DO_POSITION }
+        work.push(Planned { op: Op { id, pid: w.pid, does, ok: 0, box: Box { x: corner_x, y: corner_y, w: 0.0, h: 0.0 } }, step: .Park })
+    }
+    for id in plan.floating {
+        let .Some(w) = wm.windows.get_view(id) else { continue }
+        if !w.parked { continue }
+        let back = w.floated_at ?? tessera.core.Rect.new(0.0, 0.0, 0.0, 0.0)
+        work.push(Planned { op: Op { id, pid: w.pid, does: if w.floated_at.is_some() { DO_POSITION } else { 0 }, ok: 0, box: Box.of(back) }, step: .Unpark })
+    }
+    let writes = work.len()
+    if target is .Some(id) {
+        // Goes last among its app's operations, once the window is in place. Other apps' writes
+        // run alongside instead of holding it up.
+        if wm.windows.get_view(id) is .Some(w) {
+            let does = if Mac.frontmost() == w.pid { DO_FOCUS } else { DO_FOCUS | DO_FRONT }
+            work.push(Planned { op: Op { id, pid: w.pid, does, ok: 0, box: Box { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }, step: .Focus })
+        }
+    }
+    if work.is_empty() { return 0 }
+    work.sort_by_key { p => p.op.pid }  // stable, so each app's operations stay in order
+    let ops = [p.op for p in work]
+    Mac.apply(mut ops)
+    let now = Mac.now_ns()
+    for i in 0..ops.len() {
+        let o = ops[i]
+        let read: Option<tessera.core.Rect> = if o.ok != 0 { .Some(o.box.rect()) } else { .None }
+        let step = work[i].step
+        wm.windows.modify(o.id) { mut w =>
+            match step {
+                .Place { to } => {
+                    w.frame = .Some(to)
+                    w.parked = false
+                    w.wrote_at = now
+                    if o.does & DO_READ_AFTER != 0 { w.actual = read }
+                    else if w.actual is .Some(a) { w.actual = .Some(tessera.core.Rect.new(to.x, to.y, a.w, a.h)) }
+                }
+                .Park => {
+                    w.parked = true
+                    if o.does & DO_READ_BEFORE != 0 && read.is_some() { w.floated_at = read }
+                }
+                .Unpark => {
+                    w.parked = false
+                    w.actual = .None
+                }
+                .Focus => ()
+            }
+        }
+    }
+    writes
+}
+
+/// The fewest writes that take a window from one frame to another.
+priv fn Wm.moves(wm: Wm, from: Option<tessera.core.Rect>, to: tessera.core.Rect) -> u32 {
+    // If we don't know where it is, set the size first so that the move isn't cut short, and
+    // again after it in case the other display limited it.
+    let .Some(f) = from else { return DO_SIZE_FIRST | DO_POSITION | DO_SIZE }
+    let moved = std.f64.abs(f.x - to.x) > 1.0 || std.f64.abs(f.y - to.y) > 1.0
+    let sized = std.f64.abs(f.w - to.w) > 1.0 || std.f64.abs(f.h - to.h) > 1.0
+    let does: u32 = 0
+    if moved { does |= DO_POSITION }
+    if sized { does |= DO_SIZE }
+    if moved && sized && wm.state.screen_at(f.mid_x(), f.mid_y()) != wm.state.screen_at(to.mid_x(), to.mid_y()) { does |= DO_SIZE_FIRST }
+    does
+}
+
+// Borders
+
+priv fn rgba(c: tessera.core.Color) -> u32 {
+    let out: u32 = 0
+    for x in [c.r, c.g, c.b, c.a] { out = (out << 8) | std.f64.round(std.f64.clamp(x, 0.0, 1.0) * 255.0).to_u32() }
+    out
+}
+
+@derive(Copy)
+priv struct Wanted { id: u32, rect: tessera.core.Rect, floating: bool }
+
+priv fn Wm.update_borders(mut wm: Wm, plan: tessera.core.Plan, restacked: bool) needs { Mac } {
+    let style = wm.config.settings.borders
+    if !style.enabled {
+        if wm.outlines.is_empty() { return }
+        for id in wm.outlines.keys() { Mac.border_drop(id) }
+        wm.outlines = Map.new()
+        return
+    }
+    let wanted: Vec<Wanted> = []
+    for p in plan.place {
+        let .Some(w) = wm.windows.get_view(p.id) else { continue }
+        if !wm.dragging(p.id) { wanted.push(Wanted { id: p.id, rect: w.actual ?? p.rect, floating: wm.state.is_floating(p.id) }) }
+    }
+    for id in plan.floating {
+        let .Some(w) = wm.windows.get_view(id) else { continue }
+        let at = if w.actual.is_some() { w.actual } else { Mac.frame(id) }
+        let .Some(f) = at else { continue }
+        wm.windows.modify(id) { mut w => w.actual = .Some(f) }
+        wanted.push(Wanted { id, rect: f, floating: true })
+    }
+    let shown = false
+    let drawn: Vec<u32> = []
+    for w in wanted {
+        let color = if wm.focused == .Some(w.id) { style.active } else if w.floating && style.floating.is_some() { style.floating } else { style.inactive }
+        let .Some(c) = color else { continue }
+        if c.a <= 0.0 { continue }
+        let old = wm.outlines.get_cloned(w.id)
+        let next = Outline { rect: w.rect, rgba: rgba(c), stale: false }
+        if old is .Some(o) {
+            if o.stale || o.rgba != next.rgba || !o.rect.is_near(w.rect) { draw(w.id, next, style) }
+        } else {
+            draw(w.id, next, style)
+            shown = true
+        }
+        wm.outlines.insert(w.id, next)
+        drawn.push(w.id)
+    }
+    for id in wm.outlines.keys() {
+        if drawn.contains(id) { continue }
+        Mac.border_hide(id)
+        let _ = wm.outlines.remove(id)
+    }
+    if !shown && !restacked && wm.outlined == wm.focused { return }
+    // Each border goes right above its window. The focused window was raised last.
+    for id in drawn { if wm.focused != .Some(id) { Mac.border_above(id) } }
+    if wm.focused is .Some(id) { if drawn.contains(id) { Mac.border_above(id) } }
+    wm.outlined = wm.focused
+}
+
+priv fn draw(id: u32, o: Outline, style: tessera.core.Borders) needs { Mac } {
+    let n = style.width
+    let r = tessera.core.Rect.new(o.rect.x - n, o.rect.y - n, o.rect.w + 2.0 * n, o.rect.h + 2.0 * n)
+    Mac.border(id, r, n, if style.radius > 0.0 { style.radius + n } else { 0.0 }, o.rgba)
+}
+
+/// We learned where a window really is.
+priv fn Wm.frame_read(mut wm: Wm, id: u32, f: tessera.core.Rect) needs { Mac } {
+    let .Some(w) = wm.windows.get_view(id) else { return }
+    if w.parked || wm.dragging(id) || !wm.config.settings.borders.enabled { return }
+    if w.actual is .Some(a) { if a.is_near(f) { return } }
+    wm.windows.modify(id) { mut w => w.actual = .Some(f) }
+    let .Some(o) = wm.outlines.get_cloned(id) else { return }
+    if o.rect.is_near(f) { return }
+    let next = Outline { rect: f, ..o }
+    draw(id, next, wm.config.settings.borders)
+    wm.outlines.insert(id, next)
+}
+
+// Menu bar
+
+priv fn Wm.problem(wm: Wm) -> Option<str> { if wm.config_error.is_some() { wm.config_error.clone() } else { wm.config.problem() } }
+
+/// One short line: the workspaces that have windows and the current one, such as `1 2 [5]`.
+priv fn Wm.update_status(mut wm: Wm) needs { Mac } {
+    if !wm.config.settings.status_bar {
+        if !wm.status.is_empty() { Mac.hide_status() }
+        wm.status = ""
+        return
+    }
+    let current = wm.state.current_index()
+    let lines: Vec<str> = []
+    let problem = wm.problem()
+    if problem.is_some() { lines.push("!⚠") }
+    for i in 0..wm.state.workspaces.len() {
+        let ws = wm.state.workspaces[i]
+        let kind = if i == current { "2" } else if ws.stack.is_none() { continue } else if wm.state.screen_showing(i).is_some() { "1" } else { "0" }
+        lines.push("$kind${ws.tag}")
+    }
+    let here = wm.state.current()
+    let tip = problem ?? "TesseraWM: workspace ${here.tag}, layout ${here.layouts.current().id}"
+    let all = std.text.join(lines, "\n")
+    let key = "$all\t$tip"
+    if key == wm.status { return }
+    wm.status = key
+    Mac.status(all, tip)
+}
+
+@derive(Eq)
+priv enum Pick { Nothing, Do { command: tessera.core.Command }, Settings }
+
+/// The menu is built when it opens, so it costs nothing while closed. It waits for a choice.
+priv fn Wm.show_menu(mut wm: Wm) needs { Outside } {
+    let lines: Vec<str> = []
+    let picks: Vec<Pick> = []
+    let current = wm.state.current_index()
+    for i in 0..wm.state.workspaces.len() {
+        let ws = wm.state.workspaces[i]
+        if ws.stack.is_none() && i != current { continue }
+        let apps: Vec<str> = []
+        for id in ws.windows() {
+            if wm.windows.get_view(id) is .Some(w) { if !apps.contains(w.facts.app) { apps.push(w.facts.app.clone()) } }
+        }
+        let tick = if i == current { "*" } else { " " }
+        lines.push(one_line("$tick ${ws.tag}   ${std.text.join(apps, ", ")}"))
+        picks.push(.Do { command: .Workspace { tag: ws.tag.clone() } })
+    }
+    lines.push("--")
+    lines.push("x Layout")
+    picks.push(.Nothing)
+    picks.push(.Nothing)
+    let layouts = wm.state.current().layouts
+    for id in layouts.ids() {
+        lines.push("${if id == layouts.current().id { "*" } else { " " }}   $id")
+        picks.push(.Do { command: .LayoutSet { id: id.clone() } })
+    }
+    lines.push("--")
+    picks.push(.Nothing)
+    if wm.problem() is .Some(p) {
+        lines.push(one_line("x ⚠ $p"))
+        picks.push(.Nothing)
+    }
+    lines.push(" ,Settings…")
+    picks.push(.Settings)
+    lines.push(" rRetile")
+    picks.push(.Do { command: .Retile })
+    lines.push(" lReload Config")
+    picks.push(.Do { command: .Reload })
+    lines.push("--")
+    picks.push(.Nothing)
+    lines.push(" qQuit TesseraWM")
+    picks.push(.Do { command: .Quit })
+
+    let .Some(at) = Mac.menu(std.text.join(lines, "\n")) else { return }
+    if at >= picks.len() { return }
+    match picks[at] {
+        .Nothing => ()
+        .Settings => { let _ = wm.open_settings() }
+        .Do { command } => {
+            try { wm.perform(tessera.core.Invocation { command: command.clone() })? } catch { tessera.core.Invalid { message } => log(message) }
+        }
+    }
+}
+
+priv fn one_line(s: str) -> str { s.replace("\n", " ") }
+
+/// The settings window is a program of its own, next to this one. It edits the config file, and
+/// we notice.
+pub fn Wm.open_settings(wm: Wm) -> bool needs { Mac, std.sys.Stdio } {
+    let ok = Mac.spawn(["${Mac.program_folder()}/tessera-settings", wm.path.clone()])
+    if !ok { log("can't open the settings window: tessera-settings isn't next to this program") }
+    ok
+}

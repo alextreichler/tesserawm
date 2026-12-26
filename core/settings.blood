@@ -1,0 +1,387 @@
+/// Everything the config file can say, with defaults for what it leaves out.
+namespace tessera.core
+
+@derive(Copy, Eq, Show)
+pub struct Color { pub r: f64, pub g: f64, pub b: f64, pub a: f64 = 1.0 }
+
+/// Reads `#rgb`, `#rrggbb` or `#rrggbbaa`.
+pub fn Color.parse(text: str) -> Option<Color> {
+    let t = if text.starts_with("#") { text[1..text.len()].clone() } else if text.starts_with("0x") { text[2..text.len()].clone() } else { text.clone() }
+    let hex: Vec<u8> = []
+    for b in std.bytes.of_str(t) {
+        if !std.text.is_ascii_hexdigit(b) { return .None }
+        hex.push(b)
+        if t.len() == 3 { hex.push(b) }
+    }
+    if hex.len() == 6 { hex.push_str("ff") }
+    if hex.len() != 8 { return .None }
+    let digits = hex.to_str() ?? ""
+    let v = std.num.parse_u64_radix(digits, 16) ?? 0
+    .Some(Color { r: channel(v, 24), g: channel(v, 16), b: channel(v, 8), a: channel(v, 0) })
+}
+
+priv fn channel(v: u64, shift: u64) -> f64 { ((v >> shift) & 0xFF).to_f64() / 255.0 }
+
+pub fn Color.to_text(c: Color) -> str {
+    let out: Vec<u8> = []
+    out.push_str("#")
+    for x in [c.r, c.g, c.b] { out.push_hex(std.f64.round(x * 255.0).to_u64(), 2, .Lower) }
+    if c.a < 1.0 { out.push_hex(std.f64.round(c.a * 255.0).to_u64(), 2, .Lower) }
+    out.to_str() ?? ""
+}
+
+/// Outlines drawn in the gap around each window.
+@derive(Copy, Eq, Show)
+pub struct Borders {
+    pub enabled: bool = false,
+    pub width: f64 = 3.0,
+    /// The corner radius of the window the border hugs; 0 is square.
+    pub radius: f64 = 10.0,
+    pub active: Option<Color>,
+    /// `.None` draws nothing around unfocused windows.
+    pub inactive: Option<Color>,
+    /// Unfocused floating windows and scratchpads; `.None` means like `inactive`.
+    pub floating: Option<Color> = .None,
+}
+
+/// A window rule. `app` is a bundle id or app name; `title` is a regular expression.
+@derive(Eq, Show)
+pub struct Rule {
+    pub app: Option<str> = .None,
+    pub title: Option<str> = .None,
+    pub float: Option<bool> = .None,
+    pub workspace: Option<str> = .None,
+    pub ignore: bool = false,
+}
+
+/// A window you summon and dismiss with one key.
+@derive(Eq, Show)
+pub struct Scratchpad {
+    pub name: str,
+    /// Launches it the first time.
+    pub command: Option<str> = .None,
+    pub app: Option<str> = .None,
+    pub title: Option<str> = .None,
+    pub size: PadSize = PadSize {},
+}
+
+@derive(Eq, Show)
+pub struct Binding { pub chord: Chord, pub command: Invocation }
+
+pub struct Settings {
+    pub mod: str = "alt",
+    pub terminal: str = "open -na Terminal",
+    pub workspaces: Vec<str>,
+    pub gaps_outer: f64 = 8.0,
+    pub gaps_inner: f64 = 8.0,
+    pub cycle: Vec<str>,
+    pub main_ratio: f64 = 0.6,
+    pub main_count: u64 = 1,
+    pub single_width: f64 = 0.7,
+    pub single_on_builtin: bool = false,
+    pub mouse_follows_focus: bool = false,
+    pub focus_follows_mouse: bool = false,
+    pub drag_to_swap: bool = true,
+    pub status_bar: bool = true,
+    pub keys: Vec<Binding> = [],
+    pub rules: Vec<Rule> = [],
+    pub scratchpads: Vec<Scratchpad> = [],
+    pub borders: Borders,
+    /// Problems that don't stop the file from being used.
+    pub warnings: Vec<str> = [],
+}
+
+pub struct KeyLine { pub keys: str, pub command: str }
+
+pub fn default_keys() -> Vec<KeyLine> {
+    let lines = [
+        "mod-j=focus down", "mod-k=focus up",
+        "mod-shift-j=swap down", "mod-shift-k=swap up",
+        "mod-return=promote", "mod-shift-return=exec $$terminal",
+        "mod-shift-q=close", "mod-t=float toggle",
+        "mod-space=layout next", "mod-shift-space=layout prev",
+        "mod-h=resize shrink", "mod-l=resize grow", "mod-equal=resize reset",
+        "mod-comma=main more", "mod-period=main fewer",
+        "mod-r=layout rotate", "mod-m=layout mirror",
+        "mod-tab=focus back", "mod-shift-tab=workspace back",
+        "mod-rightbracket=workspace next", "mod-leftbracket=workspace prev",
+        "mod-e=screen next", "mod-w=screen prev",
+        "mod-shift-e=move-to-screen next --follow", "mod-shift-w=move-to-screen prev --follow",
+        "mod-shift-r=reload", "mod-ctrl-shift-q=quit",
+        "ctrl-1..9=workspace $$1", "ctrl-shift-1..9=move-to-workspace $$1",
+    ]
+    let out: Vec<KeyLine> = []
+    for l in lines {
+        let at = l.find("=") ?? 0
+        out.push(KeyLine { keys: l[0..at].clone(), command: l[at + 1..l.len()].clone() })
+    }
+    out
+}
+
+priv fn base() -> Settings {
+    Settings {
+        workspaces: ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
+        cycle: ["main-left", "main-top", "monocle", "grid"]
+        borders: Borders { active: Color.parse("#7aa2f7"), inactive: Color.parse("#414868") }
+    }
+}
+
+pub fn Settings.defaults() -> Settings {
+    let s = base()
+    let w: Vec<str> = []
+    s.keys = expand_keys(default_keys(), s.mod, s.terminal, mut w)
+    s
+}
+
+/// A fresh set of layouts for one workspace.
+pub fn Settings.layouts(s: Settings) -> Layouts {
+    let all: Vec<Layout> = []
+    for id in s.cycle {
+        if Tiler.named(id, s.main_count, s.main_ratio) is .Some(t) {
+            all.push(Layout { id: id.clone(), tiler: t.clone(), outer: s.gaps_outer, inner: s.gaps_inner })
+        }
+    }
+    if all.is_empty() { all.push(Layout { id: "main-left", tiler: Tiler.main(.Left, 1, 0.6), outer: s.gaps_outer, inner: s.gaps_inner }) }
+    Layouts.new(move all)
+}
+
+// Reading TOML. A wrong type is a warning, and the default stays.
+
+priv fn type_name(v: toml.Value) -> str {
+    match v {
+        .Str { .. } => "string"
+        .Int { .. } => "integer"
+        .Float { .. } => "float"
+        .Bool { .. } => "boolean"
+        .DateTime { .. } => "date"
+        .Array { .. } => "array"
+        .Table { .. } => "table"
+    }
+}
+
+/// One table of the file, its path for messages, and where the warnings go.
+struct Reader { at: str, table: toml.Value }
+
+priv fn Reader.mismatch(r: Reader, key: str, want: str, v: toml.Value, mut w: Vec<str>) {
+    w.push("${r.at}$key: expected $want, found ${type_name(v)}")
+}
+
+priv fn Reader.text(r: Reader, key: str, mut w: Vec<str>) -> Option<str> {
+    let .Some(v) = r.table.get(key) else { return .None }
+    if v is .Str { v: s } { return .Some(s.clone()) }
+    r.mismatch(key, "string", v, mut w)
+    .None
+}
+
+/// A string, or a whole number written without quotes.
+priv fn Reader.tag(r: Reader, key: str, mut w: Vec<str>) -> Option<str> {
+    if r.table.get_int(key) is .Some(n) { return .Some("$n") }
+    r.text(key, mut w)
+}
+
+priv fn Reader.flag(r: Reader, key: str, mut w: Vec<str>) -> Option<bool> {
+    let .Some(v) = r.table.get(key) else { return .None }
+    if v is .Bool { v: b } { return .Some(b) }
+    r.mismatch(key, "boolean", v, mut w)
+    .None
+}
+
+priv fn Reader.number(r: Reader, key: str, mut w: Vec<str>) -> Option<f64> {
+    let .Some(v) = r.table.get(key) else { return .None }
+    if v is .Float { v: x } { return .Some(x) }
+    if v is .Int { v: n } { return .Some(n.to_f64()) }
+    r.mismatch(key, "number", v, mut w)
+    .None
+}
+
+priv fn Reader.list(r: Reader, key: str, mut w: Vec<str>) -> Option<Vec<str>> {
+    let .Some(v) = r.table.get(key) else { return .None }
+    let .Array { items } = v else {
+        r.mismatch(key, "array", v, mut w)
+        return .None
+    }
+    let out: Vec<str> = []
+    for i in items {
+        if i is .Str { v: s } { out.push(s.clone()) } else if i is .Int { v: n } { out.push("$n") }
+    }
+    .Some(out)
+}
+
+priv fn Reader.open(r: Reader, key: str, mut w: Vec<str>) -> Option<Reader> {
+    let .Some(v) = r.table.get(key) else { return .None }
+    if v is .Table { .. } { return .Some(Reader { at: "${r.at}$key.", table: v }) }
+    r.mismatch(key, "table", v, mut w)
+    .None
+}
+
+priv fn Reader.keys(r: Reader) -> Vec<str> {
+    let .Table { entries } = r.table else { return [] }
+    let ks = [e.key.clone() for e in entries]
+    ks.sort()
+    ks
+}
+
+priv fn Reader.expect(r: Reader, known: Vec<str>, mut w: Vec<str>) {
+    for k in r.keys() { if !known.contains(k) { w.push("unknown setting '${r.at}$k'") } }
+}
+
+/// Parses a config file. Only broken TOML fails; other problems are warnings.
+pub fn Settings.parse(text: str) -> Settings fails { Invalid } {
+    let doc = try { toml.parse(text)? } catch {
+        toml.Error { line, msg, .. } => fail Invalid { message: "line $line: $msg" }
+    }
+    let s = base()
+    let w: Vec<str> = []
+    let r = Reader { at: "", table: doc }
+    r.expect(["mod", "terminal", "workspaces", "mouse-follows-focus", "focus-follows-mouse", "drag-to-swap", "status-bar", "default-keys", "gaps", "layout", "keys", "rules", "scratchpads", "borders"], mut w)
+    if r.text("mod", mut w) is .Some(v) { s.mod = v.clone() }
+    if r.text("terminal", mut w) is .Some(v) { s.terminal = v.clone() }
+    if r.list("workspaces", mut w) is .Some(v) {
+        let seen: Set<str> = Set.new()
+        for t in v { let _ = seen.insert(t.clone()) }
+        if v.is_empty() { w.push("workspaces: need at least one") }
+        else if seen.len() != v.len() { w.push("workspaces: names must be unique") }
+        else { s.workspaces = v.clone() }
+    }
+    s.mouse_follows_focus = r.flag("mouse-follows-focus", mut w) ?? false
+    s.focus_follows_mouse = r.flag("focus-follows-mouse", mut w) ?? false
+    s.drag_to_swap = r.flag("drag-to-swap", mut w) ?? true
+    s.status_bar = r.flag("status-bar", mut w) ?? true
+    if r.open("gaps", mut w) is .Some(g) {
+        g.expect(["outer", "inner"], mut w)
+        s.gaps_outer = std.f64.max(0.0, g.number("outer", mut w) ?? s.gaps_outer)
+        s.gaps_inner = std.f64.max(0.0, g.number("inner", mut w) ?? s.gaps_inner)
+    }
+    if r.open("layout", mut w) is .Some(l) { read_layout(mut s, l, mut w) }
+
+    let lines = if r.flag("default-keys", mut w) ?? true { default_keys() } else { [] }
+    if r.open("keys", mut w) is .Some(k) {
+        for key in k.keys() {
+            if k.table.get_str(key) is .Some(command) { lines.push(KeyLine { keys: key.clone(), command: command.clone() }) }
+            else { w.push("keys.$key: command must be a string") }
+        }
+    }
+    s.keys = expand_keys(lines, s.mod, s.terminal, mut w)
+
+    if r.table.get("rules") is .Some(v) {
+        let .Array { items } = v else { fail Invalid { message: "rules must be written as [[rules]] tables" } }
+        for i in 0..items.len() { read_rule(mut s, Reader { at: "rules[$i].", table: items[i].clone() }, mut w) }
+    }
+    if r.open("scratchpads", mut w) is .Some(p) {
+        for name in p.keys() {
+            if p.open(name, mut w) is .Some(t) { read_scratchpad(mut s, name, t, mut w) }
+        }
+    }
+    if r.open("borders", mut w) is .Some(b) { read_borders(mut s.borders, b, mut w) }
+    s.warnings = move w
+    s
+}
+
+priv fn read_layout(mut s: Settings, l: Reader, mut w: Vec<str>) {
+    l.expect(["cycle", "main-ratio", "main-count", "single-window-width", "single-window-on-laptop"], mut w)
+    if l.list("cycle", mut w) is .Some(v) {
+        let names = layout_names()
+        let good = [n.clone() for n in v if names.contains(n)]
+        let bad = [n.clone() for n in v if !names.contains(n)]
+        if !bad.is_empty() {
+            w.push("layout.cycle: unknown layout(s) ${std.text.join(bad, ", ")}; known: ${std.text.join(names, ", ")}")
+        }
+        if !good.is_empty() { s.cycle = good }
+    }
+    if l.number("main-ratio", mut w) is .Some(v) { s.main_ratio = limit(v) }
+    if l.number("main-count", mut w) is .Some(v) { s.main_count = std.f64.max(0.0, v).to_u64() }
+    if l.number("single-window-width", mut w) is .Some(v) {
+        if v <= 0.0 || v > 1.0 { w.push("layout.single-window-width: must be above 0 and at most 1 (1 fills the screen)") }
+        else { s.single_width = std.f64.max(0.1, v) }
+    }
+    s.single_on_builtin = l.flag("single-window-on-laptop", mut w) ?? false
+}
+
+priv fn read_rule(mut s: Settings, r: Reader, mut w: Vec<str>) {
+    r.expect(["app", "title", "float", "workspace", "ignore"], mut w)
+    let rule = Rule {
+        app: r.text("app", mut w)
+        title: r.text("title", mut w)
+        float: r.flag("float", mut w)
+        workspace: r.tag("workspace", mut w)
+        ignore: r.flag("ignore", mut w) ?? false
+    }
+    if rule.app.is_none() && rule.title.is_none() {
+        w.push("${r.at}: needs app or title to match on")
+        return
+    }
+    if rule.workspace is .Some(ws) { if !s.workspaces.contains(ws) { w.push("${r.at}workspace: no workspace '$ws'") } }
+    s.rules.push(rule)
+}
+
+priv fn read_scratchpad(mut s: Settings, name: str, t: Reader, mut w: Vec<str>) {
+    t.expect(["command", "app", "title", "width", "height"], mut w)
+    if name == "claim" || name == "release" {
+        w.push("scratchpads.$name: '$name' is reserved, pick another name")
+        return
+    }
+    let pad = Scratchpad {
+        name: name.clone()
+        command: t.text("command", mut w)
+        app: t.text("app", mut w)
+        title: t.text("title", mut w)
+        size: PadSize.new(t.number("width", mut w) ?? 0.6, t.number("height", mut w) ?? 0.6)
+    }
+    if pad.command.is_none() && pad.app.is_none() && pad.title.is_none() {
+        w.push("scratchpads.$name: needs a command, or app/title to find its window")
+    }
+    s.scratchpads.push(pad)
+}
+
+priv fn read_borders(mut b: Borders, r: Reader, mut w: Vec<str>) {
+    r.expect(["enabled", "width", "radius", "active-color", "inactive-color", "floating-color"], mut w)
+    // A [borders] table turns them on unless it says otherwise.
+    b.enabled = r.flag("enabled", mut w) ?? true
+    b.width = std.f64.clamp(r.number("width", mut w) ?? b.width, 0.5, 32.0)
+    b.radius = std.f64.clamp(r.number("radius", mut w) ?? b.radius, 0.0, 64.0)
+    b.active = read_color(r, "active-color", b.active, mut w)
+    b.inactive = read_color(r, "inactive-color", b.inactive, mut w)
+    b.floating = read_color(r, "floating-color", b.floating, mut w)
+}
+
+priv fn read_color(r: Reader, key: str, default: Option<Color>, mut w: Vec<str>) -> Option<Color> {
+    let .Some(text) = r.text(key, mut w) else { return default }
+    if text == "none" || text == "transparent" { return .None }
+    let c = Color.parse(text)
+    if c.is_some() { return c }
+    w.push("${r.at}$key: '$text' is not a colour; use \"#rrggbb\", \"#rrggbbaa\" or \"none\"")
+    default
+}
+
+/// Expands `mod`, `$terminal` and ranges such as `mod-1..9`. A later binding for the same chord
+/// replaces an earlier one, and `none` removes it.
+priv fn expand_keys(lines: Vec<KeyLine>, mod: str, terminal: str, mut w: Vec<str>) -> Vec<Binding> {
+    let found: std.OrderedMap<str, Binding> = std.OrderedMap.new()
+    for l in lines {
+        let spec = if l.keys.starts_with("mod-") { "$mod${l.keys[3..l.keys.len()]}" } else { l.keys.clone() }
+        let command = l.command.replace("$$terminal", terminal)
+        let n = spec.len()
+        let is_range = n >= 4 && spec[n - 3..n - 1] == ".." && std.text.is_ascii_digit(spec.byte(n - 4)) && std.text.is_ascii_digit(spec.byte(n - 1))
+        if is_range {
+            for d in spec.byte(n - 4)..=spec.byte(n - 1) {
+                let digit = std.text.from_scalar(d.to_u32())
+                bind(mut found, l.keys, "${spec[0..n - 4]}$digit", command.replace("$$1", digit), mut w)
+            }
+        } else {
+            bind(mut found, l.keys, spec, command, mut w)
+        }
+    }
+    let out: Vec<Binding> = []
+    found.for_each { _k, b => if !(b.command.command is .Nothing) { out.push(b.clone()) } }
+    out
+}
+
+priv fn bind(mut found: std.OrderedMap<str, Binding>, written: str, keys: str, command: str, mut w: Vec<str>) {
+    try {
+        let chord = Chord.parse(keys)?
+        let inv = Invocation.parse(command)?
+        found.insert(chord.to_text(), Binding { chord, command: inv })
+    } catch {
+        Invalid { message } => w.push("keys.$written: $message")
+    }
+}

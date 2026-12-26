@@ -1,0 +1,88 @@
+/// The socket the command line talks to. It's served from the same event loop as everything
+/// else, so a request always sees a settled model.
+namespace tessera
+
+/// Longer requests than this are cut off.
+priv const MOST: u64 = 8388608
+
+pub enum Listening { On { fd: i32 }, AlreadyRunning, Failed { why: str } }
+
+/// $TESSERA_SOCKET, else a socket in this user's private temporary folder.
+pub fn socket_path() -> str needs { std.sys.Env, Mac } {
+    let own = std.os.env("TESSERA_SOCKET") ?? ""
+    if !own.is_empty() { return own }
+    let dir = Mac.temporary_folder()
+    if dir.ends_with("/") { "${dir}tessera.sock" } else { "$dir/tessera.sock" }
+}
+
+pub fn listen(path: str) -> Listening needs { std.sys.Unix, std.sys.Fs, std.sys.Net } {
+    try {
+        let fd = std.sys.Unix.connect(path)?
+        std.sys.Net.close_quiet(move fd)
+        return .AlreadyRunning
+    } catch { std.sys.IoError { .. } => () }
+    let _ = try std.sys.Fs.remove(path)  // left over from a run that crashed
+    try {
+        let fd = std.sys.Unix.listen_with_mode(path, 32, 0o600)?
+        .On { fd: std.os.into_raw(move fd) }
+    } catch { std.sys.IoError { kind, .. } => .Failed { why: "can't listen on $path: $kind" } }
+}
+
+/// Sends the last reply and hangs up.
+pub fn finish(fd: i32, v: std.json.Value) needs { Mac } {
+    let _ = Mac.send(fd, "${v.encode()}\n")
+    Mac.close_fd(fd)
+}
+
+pub fn Wm.hang_up(mut wm: Wm, fd: i32) needs { Mac } {
+    wm.subscribers.retain { s => s.fd != fd }
+    wm.waiting.retain { w => w != fd }
+    let _ = wm.incoming.remove(fd)
+    Mac.close_fd(fd)
+}
+
+/// Takes a new client.
+pub fn accept(mut wm: Wm, listener: i32) needs { Mac, std.sys.Unix } {
+    let l = std.os.from_raw(listener)
+    try {
+        let c = std.os.into_raw(move std.sys.Unix.accept(l)?)
+        wm.incoming.insert(c, std.bytes.Bytes.new())
+        Mac.watch_fd(c)
+    } catch { std.sys.IoError { .. } => () }
+    let _ = std.os.into_raw(move l)
+    Mac.rewatch_fd(listener)
+}
+
+/// A client sent something, or hung up.
+pub fn Wm.receive(mut wm: Wm, fd: i32) needs { Outside, std.sys.Net } {
+    let part = std.bytes.Bytes.new()
+    let f = std.os.from_raw(fd)
+    let n = std.sys.Net.recv(f, mut part) ?? 0
+    let _ = std.os.into_raw(move f)
+    if n == 0 { return wm.hang_up(fd) }
+    let listening = wm.subscribers.any { s => s.fd == fd } || wm.waiting.contains(fd)
+    if listening {  // nothing more to say, but we do want to hear it hang up
+        Mac.rewatch_fd(fd)
+        return
+    }
+    let line: Option<Vec<u8>> = .None
+    let full = false
+    wm.incoming.modify(fd) { mut b =>
+        b.push_bytes(part.view_of())
+        if b.view_of().find_byte_opt('\n') is .Some(at) { line = .Some(b.view_of()[0..at].to_vec()) }
+        full = b.len() > MOST
+    }
+    if line is .None {
+        if full { wm.hang_up(fd) } else { Mac.rewatch_fd(fd) }
+        return
+    }
+    let _ = wm.incoming.remove(fd)
+    let .Some((args, input)) = parse_request((line ?? []).view_of()) else { return finish(fd, failure("malformed request")) }
+    match wm.answer(args, input, fd) {
+        .Reply { value } => finish(fd, value)
+        .Stream { value } => {
+            if Mac.send(fd, "${value.encode()}\n") { Mac.rewatch_fd(fd) } else { wm.hang_up(fd) }
+        }
+        .Later => Mac.rewatch_fd(fd)
+    }
+}

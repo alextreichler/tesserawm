@@ -1,0 +1,129 @@
+/// Requests, batches and events, against the pretend Mac.
+namespace tessera
+
+fn ask_wm(mut wm: Wm, args: Vec<str>, input: str) -> str needs { Lab } {
+    match wm.answer(args, input, 7) {
+        .Reply { value } => value.encode()
+        .Stream { value } => value.encode()
+        .Later => "later"
+    }
+}
+
+fn result_of(reply: str) -> std.json.Value fails { std.json.Bad, NotFound } { std.json.Value.parse(reply)?.get("result")? }
+
+test "query describes screens, workspaces and windows" {
+    provide { Mac.Pretend, std.sys.MemFs, std.sys.Stdio.Null } {
+        furnish()
+        let wm = begin("")?
+        change { mut w => w.edit(3) { mut x => x.title = "changed since" } }
+        let r = result_of(ask_wm(mut wm, ["query"], ""))?
+        assert r.get("focused")?.get("window")?.as_u64() == .Some(3)
+        assert r.get("workspaces")?.len() == 9 && r.get("windows")?.len() == 3
+        let w = result_of(ask_wm(mut wm, ["windows", "--app", "web"], ""))?.at(0)?
+        assert w.get("title")?.as_str() == .Some("changed since") && w.get("frame")?.get("w")?.as_u64().is_some()
+        assert result_of(ask_wm(mut wm, ["windows", "--title", "^SHE"], ""))?.len() == 1
+        assert ask_wm(mut wm, ["windows", "--title", "("], "").contains("not a valid regular expression")
+        assert ask_wm(mut wm, ["windows", "--nope"], "").contains("unknown option")
+    }
+}
+
+test "a dry run and a failing batch change nothing; a good batch applies in one refresh" {
+    provide { Mac.Pretend, std.sys.MemFs, std.sys.Stdio.Null } {
+        furnish()
+        let wm = begin("")?
+        forget_ops()
+        let dry = result_of(ask_wm(mut wm, ["workspace", "4", "--dry-run"], ""))?
+        assert dry.get("state")?.get("focused")?.get("workspace")?.as_str() == .Some("4")
+        let bad = ask_wm(mut wm, ["batch"], "workspace 4\nfocus 999\n")
+        assert bad.contains("command 2 failed, nothing was applied")
+        assert ask_wm(mut wm, ["batch"], "# nothing\n").contains("batch is empty")
+        assert ask_wm(mut wm, ["batch"], "[\"workspace 4\", 5]").contains("command 2: must be a string")
+        settle(mut wm)
+        assert wm.state.current().tag == "1" && Pretend.world().ops.is_empty()
+        let good = result_of(ask_wm(mut wm, ["batch"], "[[\"move-to-workspace\",\"2\",\"--window\",\"1\"], \"workspace 2\"]"))?
+        assert good.get("applied")?.as_u64() == .Some(2)
+        assert wm.state.current().tag == "2" && !is_parked(1) && is_parked(3)
+    }
+}
+
+test "a command's reply says where focus is, and errors come back as text" {
+    provide { Mac.Pretend, std.sys.MemFs, std.sys.Stdio.Null } {
+        furnish()
+        let wm = begin("")?
+        let r = result_of(ask_wm(mut wm, ["focus", "1"], ""))?
+        assert r.get("focused")?.get("id")?.as_u64() == .Some(1)
+        assert ask_wm(mut wm, ["dance"], "").contains("unknown command 'dance'")
+        assert ask_wm(mut wm, [], "").contains("empty request")
+        assert ask_wm(mut wm, ["quit"], "").contains("quitting") && wm.quitting
+    }
+}
+
+test "subscribers hear what they asked for" {
+    provide { Mac.Pretend, std.sys.MemFs, std.sys.Stdio.Null } {
+        furnish()
+        let wm = begin("")?
+        assert ask_wm(mut wm, ["subscribe", "dance"], "").contains("unknown event")
+        assert ask_wm(mut wm, ["subscribe", "workspace", "window-added"], "").contains("subscribed")
+        command(mut wm, "focus 1")?
+        assert !Pretend.world().sent.contains(7)
+        command(mut wm, "workspace 2")?
+        change { mut w => w.open(20, 4, "new") }
+        send(mut wm, .WindowOpened { id: 4, pid: 20 })
+        let lines = (Pretend.world().sent.get(7)?).trim().split("\n")
+        assert lines.len() == 2
+        assert lines[0].contains("\"workspace\":\"2\"") && lines[1].contains("window-added")
+        change { mut w => w.closed.push(7) }
+        command(mut wm, "workspace 3")?
+        assert wm.subscribers.is_empty()
+    }
+}
+
+test "exec --wait answers with the new window, or gives up" {
+    provide { Mac.Pretend, std.sys.MemFs, std.sys.Stdio.Null } {
+        furnish()
+        let wm = begin("")?
+        assert ask_wm(mut wm, ["exec", "--wait", "open", "-na", "Web"], "") == "later"
+        change { mut w => w.open(20, 4, "new") }
+        send(mut wm, .WindowOpened { id: 4, pid: 20 })
+        assert (Pretend.world().sent.get(7)?).contains("\"id\":4") && wm.waiting.is_empty()
+        change { mut w => w.sent = Map.new() }
+        assert ask_wm(mut wm, ["exec", "--wait", "true"], "") == "later"
+        wait_ms(mut wm, 10_100)
+        assert (Pretend.world().sent.get(7)?).contains("no new window appeared")
+    }
+}
+
+test "stats count refreshes" {
+    provide { Mac.Pretend, std.sys.MemFs, std.sys.Stdio.Null } {
+        furnish()
+        let wm = begin("")?
+        command(mut wm, "workspace 2")?
+        let s = result_of(ask_wm(mut wm, ["stats"], ""))?
+        assert (s.get("measured")?.as_u64() ?? 0) > 0
+        assert result_of(ask_wm(mut wm, ["stats", "--reset"], ""))?.get("refreshes")?.as_u64() == .Some(0)
+    }
+}
+
+test "a request can arrive in pieces over a real socket" {
+    provide { Mac.Pretend, std.sys.MemFs, std.sys.Stdio.Null, std.sys.Unix.Live, std.sys.Net.Live } {
+        furnish()
+        let wm = begin("")?
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move a)
+        let fd = std.os.into_raw(move b)
+        wm.incoming.insert(fd, std.bytes.Bytes.new())
+        std.sys.Net.send(a, "{\"args\":[\"pi")?
+        wm.receive(fd)
+        assert !Pretend.world().sent.contains(fd)
+        std.sys.Net.send(a, "ng\"]}\n")?
+        wm.receive(fd)
+        assert (Pretend.world().sent.get(fd)?).contains("\"version\":\"0.3.0\"") && Pretend.world().closed == [fd]
+        std.sys.Net.close(std.os.from_raw(fd))?
+    }
+}
+
+test "malformed requests are refused" {
+    assert parse_request("nonsense").is_none()
+    assert parse_request("{\"args\":[1]}").is_none()
+    assert parse_request("{\"args\":[\"a\"],\"input\":\"x\"}") == .Some((["a"], "x"))
+}

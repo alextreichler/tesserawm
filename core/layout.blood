@@ -1,0 +1,277 @@
+/// Layouts turn "n windows in this area" into one rectangle per window. They work on
+/// positions, not window handles, and every workspace owns its own copy.
+namespace tessera.core
+
+@derive(Copy, Eq, Show)
+pub enum Side { Left, Right, Top, Bottom }
+
+@derive(Copy, Eq, Show)
+pub enum Message {
+    IncMain, DecMain, ExpandMain, ShrinkMain,
+    /// Side to bottom and back.
+    Rotate,
+    /// The main area on the other side.
+    Mirror,
+    /// Makes the window at `index` of `count` bigger or smaller.
+    Resize { index: u64, count: u64, grow: bool },
+    /// The user dragged that window to this share of the screen.
+    ResizeTo { index: u64, count: u64, width: f64, height: f64 },
+    ResetSizes,
+}
+
+@derive(Eq, Show)
+pub enum Tiler {
+    Main { side: Side, count: u64, ratio: f64, initial: f64 },
+    Monocle,
+    /// Relative sizes; used only while there is one per window.
+    Columns { weights: Vec<f64> },
+    Rows { weights: Vec<f64> },
+    Grid,
+    Centered { ratio: f64 },
+}
+
+pub struct Layout {
+    pub id: str,
+    pub tiler: Tiler,
+    pub outer: f64 = 0.0,
+    pub inner: f64 = 0.0,
+}
+
+priv const STEP: f64 = 0.05
+
+pub fn layout_names() -> Vec<str> {
+    ["columns", "rows", "main-left", "main-right", "main-top", "main-bottom", "monocle", "grid", "centered"]
+}
+
+pub fn Tiler.main(side: Side, count: u64, ratio: f64) -> Tiler { Tiler.Main { side, count, ratio, initial: ratio } }
+
+pub fn Tiler.named(name: str, main_count: u64, ratio: f64) -> Option<Tiler> {
+    match name {
+        "main-left" => .Some(Tiler.main(.Left, main_count, ratio))
+        "main-right" => .Some(Tiler.main(.Right, main_count, ratio))
+        "main-top" => .Some(Tiler.main(.Top, main_count, ratio))
+        "main-bottom" => .Some(Tiler.main(.Bottom, main_count, ratio))
+        "monocle" => .Some(Tiler.Monocle)
+        "columns" => .Some(Tiler.Columns { weights: [] })
+        "rows" => .Some(Tiler.Rows { weights: [] })
+        "grid" => .Some(Tiler.Grid)
+        "centered" => .Some(Tiler.Centered { ratio })
+        _ => .None
+    }
+}
+
+/// Whether windows overlap, so the focused one must be raised.
+pub fn Layout.overlaps(l: Layout) -> bool { l.tiler is .Monocle }
+
+/// One rectangle per window, main first.
+pub fn Layout.arrange(l: Layout, n: u64, area: Rect) -> Vec<Rect> {
+    let inside = if l.outer > 0.0 { area.inset(l.outer) } else { area }
+    let out = l.tiler.arrange(n, inside)
+    if l.inner > 0.0 && !l.overlaps() {
+        let half = l.inner / 2.0
+        for r in mut out { r = with_gaps(r, inside, half) }
+    }
+    out
+}
+
+/// Insets only the edges that touch another window, so the outer gap stays exact.
+priv fn with_gaps(r: Rect, area: Rect, half: f64) -> Rect {
+    let left = if r.x > area.x + 0.5 { half } else { 0.0 }
+    let top = if r.y > area.y + 0.5 { half } else { 0.0 }
+    let right = if r.max_x() < area.max_x() - 0.5 { half } else { 0.0 }
+    let bottom = if r.max_y() < area.max_y() - 0.5 { half } else { 0.0 }
+    Rect {
+        x: r.x + left
+        y: r.y + top
+        w: std.f64.max(1.0, r.w - left - right)
+        h: std.f64.max(1.0, r.h - top - bottom)
+    }
+}
+
+pub fn Tiler.arrange(t: Tiler, n: u64, r: Rect) -> Vec<Rect> {
+    let out: Vec<Rect> = Vec.with_capacity(n)
+    if n == 0 { return out }
+    match t {
+        .Monocle => { for _ in 0..n { out.push(r) } }
+        .Columns { weights } => {
+            if weights.len() == n { r.weighted_columns_into(weights, mut out) } else { r.columns_into(n, mut out) }
+        }
+        .Rows { weights } => {
+            if weights.len() == n { r.weighted_rows_into(weights, mut out) } else { r.rows_into(n, mut out) }
+        }
+        .Grid => {
+            let cols = std.f64.ceil(n.to_f64().sqrt()).to_u64()
+            let rem = n % cols
+            let count = n / cols + (if rem > 0 { 1 } else { 0 })
+            let rows: Vec<Rect> = []
+            r.rows_into(count, mut rows)
+            for i in 0..count {
+                rows[i].columns_into(if i == count - 1 && rem > 0 { rem } else { cols }, mut out)
+            }
+        }
+        .Centered { ratio } => arrange_centered(ratio, n, r, mut out)
+        .Main { side, count, ratio, .. } => arrange_main(side, std.num.min(count, n), ratio, n, r, mut out)
+    }
+    out
+}
+
+priv fn arrange_centered(ratio: f64, n: u64, r: Rect, mut out: Vec<Rect>) {
+    if n == 1 {
+        out.push(r)
+        return
+    }
+    if n == 2 {
+        let (a, b) = r.split_x(ratio)
+        out.push(a)
+        out.push(b)
+        return
+    }
+    let side = std.f64.round(r.w * (1.0 - ratio) / 2.0)
+    let main = Rect { x: r.x + side, w: r.w - 2.0 * side, ..r }
+    out.push(main)
+    let left = (n - 1) / 2
+    Rect { w: side, ..r }.rows_into(left, mut out)
+    Rect { x: main.max_x(), w: r.max_x() - main.max_x(), ..r }.rows_into(n - 1 - left, mut out)
+}
+
+priv fn arrange_main(side: Side, main: u64, ratio: f64, n: u64, r: Rect, mut out: Vec<Rect>) {
+    let upright = side is .Left | .Right
+    // No stack, or no main: whichever exists gets the whole area.
+    if main == 0 || main == n {
+        if upright { r.rows_into(n, mut out) } else { r.columns_into(n, mut out) }
+        return
+    }
+    let (first, second) = match side {
+        .Left => r.split_x(ratio)
+        .Right => r.split_x(1.0 - ratio)
+        .Top => r.split_y(ratio)
+        .Bottom => r.split_y(1.0 - ratio)
+    }
+    let flipped = side is .Right | .Bottom
+    let a = if flipped { second } else { first }
+    let b = if flipped { first } else { second }
+    if upright {
+        a.rows_into(main, mut out)
+        b.rows_into(n - main, mut out)
+    } else {
+        a.columns_into(main, mut out)
+        b.columns_into(n - main, mut out)
+    }
+}
+
+priv fn limit(x: f64) -> f64 { std.f64.clamp(x, 0.05, 0.95) }
+
+pub fn Tiler.handle(mut t: Tiler, m: Message) {
+    t = match move t {
+        .Main { side, count, ratio, initial } => handled_main(side, count, ratio, initial, m)
+        .Columns { weights } => {
+            let ws = move weights
+            if m is .ResizeTo { index, count, width, .. } { set_share(mut ws, index, count, width) } else { resize_weights(mut ws, m) }
+            Tiler.Columns { weights: move ws }
+        }
+        .Rows { weights } => {
+            let ws = move weights
+            if m is .ResizeTo { index, count, height, .. } { set_share(mut ws, index, count, height) } else { resize_weights(mut ws, m) }
+            Tiler.Rows { weights: move ws }
+        }
+        .Centered { ratio } => Tiler.Centered {
+            ratio: match m {
+                .ExpandMain => std.f64.min(0.9, ratio + STEP)
+                .ShrinkMain => std.f64.max(0.1, ratio - STEP)
+                _ => ratio
+            }
+        }
+        .Monocle => Tiler.Monocle
+        .Grid => Tiler.Grid
+    }
+}
+
+priv fn handled_main(side: Side, count: u64, ratio: f64, initial: f64, m: Message) -> Tiler {
+    let next = (side, count, ratio)
+    match m {
+        .IncMain => { next.1 = count + 1 }
+        .DecMain => { if count > 0 { next.1 = count - 1 } }
+        .ExpandMain => { next.2 = limit(ratio + STEP) }
+        .ShrinkMain => { next.2 = limit(ratio - STEP) }
+        // Growing a main window grows the main area; growing a stacked one shrinks it.
+        .Resize { index, count: n, grow } => {
+            let in_main = index < std.num.min(count, n)
+            next.2 = limit(if grow == in_main { ratio + STEP } else { ratio - STEP })
+        }
+        .ResizeTo { index, count: n, width, height } => {
+            if n >= 2 {
+                let share = if side is .Left | .Right { width } else { height }
+                next.2 = limit(if index < std.num.min(count, n) { share } else { 1.0 - share })
+            }
+        }
+        .ResetSizes => { next.2 = initial }
+        .Rotate => { next.0 = match side { .Left => .Top, .Top => .Left, .Right => .Bottom, .Bottom => .Right } }
+        .Mirror => { next.0 = match side { .Left => .Right, .Right => .Left, .Top => .Bottom, .Bottom => .Top } }
+    }
+    Tiler.Main { side: next.0, count: next.1, ratio: next.2, initial }
+}
+
+/// Grows or shrinks one share by 15% of an equal one, keeping every share at least a third
+/// of an equal one.
+pub fn resize_weights(mut ws: Vec<f64>, m: Message) {
+    match m {
+        .ResetSizes => ws.clear()
+        .Resize { index, count, grow } => {
+            if count < 2 || index >= count { return }
+            if ws.len() != count { ws = Vec.filled(count, 1.0) }
+            let floor = 1.0 / 3.0
+            if grow {
+                let room = 0.0
+                for j in 0..count { if j != index { room += std.f64.max(0.0, ws[j] - floor) } }
+                let delta = std.f64.min(0.15, room)
+                if delta <= 0.0 { return }
+                for j in 0..count {
+                    if j != index { ws[j] -= delta * std.f64.max(0.0, ws[j] - floor) / room }
+                }
+                ws[index] += delta
+            } else {
+                let delta = ws[index] - std.f64.max(floor, ws[index] - 0.15)
+                for j in 0..count { if j != index { ws[j] += delta / (count - 1).to_f64() } }
+                ws[index] -= delta
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Gives `index` this share (0 to 1) of the total, scaling the others to fill the rest.
+priv fn set_share(mut ws: Vec<f64>, index: u64, count: u64, share: f64) {
+    if count < 2 || index >= count { return }
+    if ws.len() != count { ws = Vec.filled(count, 1.0) }
+    let n = count.to_f64()
+    let floor = 1.0 / 3.0 / n
+    let s = std.f64.min(1.0 - floor * (n - 1.0), std.f64.max(floor, share))
+    let others = total(ws) - ws[index]
+    for j in 0..count {
+        if j != index {
+            ws[j] = if others > 0.0 { ws[j] / others * (1.0 - s) * n } else { (1.0 - s) * n / (n - 1.0) }
+        }
+    }
+    ws[index] = s * n
+}
+
+/// A lone window's centred column: `width` is its share of the screen.
+pub fn narrow(r: Rect, area: Rect, width: f64) -> Rect {
+    let w = std.f64.min(r.w, std.f64.round(area.w * width))
+    Rect { x: std.f64.round(area.x + (area.w - w) / 2.0), w, ..r }
+}
+
+/// The layouts a workspace cycles through, one of them active. Never empty.
+pub struct Layouts { priv all: Vec<Layout>, priv at: u64 }
+
+pub fn Layouts.new(move all: Vec<Layout>) -> Layouts requires all.len() > 0 { Layouts { all: move all, at: 0 } }
+pub fn Layouts.current(ls: Layouts) -> view Layout { ls.all[ls.at] }
+pub fn Layouts.ids(ls: Layouts) -> Vec<str> { ls.all.map { l => l.id.clone() } }
+pub fn Layouts.cycle(mut ls: Layouts, d: Direction) { ls.at = step(ls.at, ls.all.len(), d) }
+pub fn Layouts.handle(mut ls: Layouts, m: Message) { ls.all[ls.at].tiler.handle(m) }
+
+pub fn Layouts.select(mut ls: Layouts, id: str) -> bool {
+    let .Some(i) = ls.all.find_index { l => l.id == id } else { return false }
+    ls.at = i
+    true
+}

@@ -1,0 +1,24 @@
+/// Whether focusing a window by hovering would cover something that should stay on top.
+namespace tessera.core
+
+@derive(Copy, Eq, Show)
+pub struct Layer {
+    pub rect: Rect,
+    /// A dialog or floating window of another app. Otherwise the window comes to the front
+    /// when the hovered one gets focus.
+    pub keep_on_top: bool,
+}
+
+priv fn overlaps(a: Rect, b: Rect) -> bool {
+    std.f64.min(a.max_x(), b.max_x()) - std.f64.max(a.x, b.x) > 1.0
+        && std.f64.min(a.max_y(), b.max_y()) - std.f64.max(a.y, b.y) > 1.0
+}
+
+/// `layers` is front to back. True if one that comes forward lies under one to keep on top.
+pub fn would_bury(layers: Vec<Layer>) -> bool {
+    for i in 0..layers.len() {
+        if layers[i].keep_on_top { continue }
+        for j in 0..i { if layers[j].keep_on_top && overlaps(layers[j].rect, layers[i].rect) { return true } }
+    }
+    false
+}

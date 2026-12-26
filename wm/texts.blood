@@ -1,0 +1,100 @@
+/// The long texts the command line prints.
+namespace tessera
+
+pub fn pad(s: str, n: u64) -> str { "$s${std.text.repeat(" ", if s.len() < n { n - s.len() } else { 0 })}" }
+
+pub fn command_table() -> str {
+    std.text.join(["  ${pad(c.usage, 44)} ${c.summary}" for c in tessera.core.command_specs()], "\n")
+}
+
+pub fn help() -> str {
+    let top = r##"tessera VERSION_HERE: a tiling window manager for macOS
+
+USAGE
+  tessera start                     run the window manager (the app does this for you)
+  tessera <command> [--dry-run]     run a command in the running window manager
+  tessera query                     full state as JSON: screens, workspaces, windows
+  tessera windows [filters]         windows as JSON (--app, --title REGEX, --workspace, --visible, --floating)
+  tessera workspaces | focused      just those parts of the state
+  tessera batch [--dry-run]         run commands from stdin atomically, in one refresh
+  tessera subscribe [events...]     stream JSON events: focus, workspace, layout, window-added, window-removed
+  tessera commands [--json]         list every command
+  tessera settings                  open the settings window (also in the menu bar)
+  tessera stats [--reset]           refresh timings per phase (plan, apply+focus, raise, pointer, borders)
+  tessera config path|check|init    find, validate or create the config file
+  tessera ai                        a guide for AI agents driving Tessera
+
+OPTIONS
+  --config PATH   config file (default: $TESSERA_CONFIG or ~/.config/tessera/tessera.toml)
+  --compact       one-line JSON output
+  --window ID     act on this window instead of the focused one (where the command allows)
+
+COMMANDS
+"##
+    let end = r##"
+EXIT CODES
+  0 ok · 1 command failed · 2 usage or config error · 3 Tessera is not running"##
+    "${top.replace("VERSION_HERE", VERSION)}${command_table()}\n$end"
+}
+
+/// How an AI agent drives Tessera.
+pub fn agent_guide() -> str {
+    r##"# Driving Tessera from an AI agent
+
+Tessera is a tiling window manager for macOS. Everything it can do is available
+from the `tessera` CLI, which talks to the running window manager over a local socket.
+Output is JSON on stdout; errors are one line on stderr with a non-zero exit code
+(1 command failed, 2 usage/config error, 3 not running).
+
+## Model
+- Screens (numbered from 1, left to right) each show one workspace.
+- Workspaces have a tag (e.g. "1".."9"), an ordered list of windows, and a layout.
+  The first tiled window is the "main" window; the layout places the rest.
+- Windows have a stable numeric `id` (the macOS window id). Use ids, not titles,
+  to target windows; titles change.
+- Floating windows are not tiled and keep their own frame.
+- Scratchpads are named floating windows that are toggled onto the current workspace
+  and hidden again. A hidden one has `"workspace": null` and a `"scratchpad"` name;
+  `query` also lists them under `scratchpads`.
+
+## Look before you act
+    tessera query                         # everything
+    tessera windows --app Safari          # filter: --app, --title REGEX, --workspace TAG, --visible, --floating
+    tessera focused
+    tessera commands --json               # every command with usage
+
+## Act
+Every command also accepts --dry-run: it returns the resulting state without
+changing anything. Prefer a dry run before rearranging many windows.
+    tessera focus 4242                    # focus a window by id (switches workspace if needed)
+    tessera move-to-workspace 3 --window 4242
+    tessera workspace 3
+    tessera layout grid                   # main-left, main-right, main-top, main-bottom, monocle, grid, centered
+    tessera order 4242 5151 6060          # put these first, in this order (first = main)
+    tessera float on --window 4242
+    tessera exec --wait open -na Safari   # run a command; replies with the new window's JSON (10s timeout)
+    tessera scratchpad term               # toggle a scratchpad ([scratchpads.term] in the config)
+    tessera scratchpad claim term --window 4242   # make an existing window play it
+
+## Many changes at once
+`batch` reads commands from stdin (a JSON array, or one per line). All are validated
+first; if any fails, none are applied. Then one refresh applies them together.
+    echo '[["move-to-workspace","2","--window","4242"],
+           ["move-to-workspace","2","--window","5151"],
+           "workspace 2", "layout main-left", "order 4242 5151"]' | tessera batch --dry-run
+Drop --dry-run to apply. The result includes the new state.
+
+## Watch
+    tessera subscribe focus window-added  # one JSON object per line, until interrupted
+
+## Config
+The config file (`tessera config path`) is TOML and reloads automatically when saved.
+Validate edits with `tessera config check` (JSON with errors and warnings); see the
+annotated defaults with `tessera config default`.
+
+## Etiquette
+- `close` presses the window's close button: apps may prompt to save. Do not close
+  windows the user did not ask about.
+- Moving windows is cheap and reversible; prefer it to closing or quitting apps.
+- `quit` stops the window manager. Avoid it unless asked."##
+}

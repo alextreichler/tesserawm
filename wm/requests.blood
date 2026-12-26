@@ -1,0 +1,367 @@
+/// Requests from the command line and from agents: `{"args": [..], "input": ".."}` in, and
+/// `{"ok": true, "result": ..}` or `{"ok": false, "error": ".."}` out, one per line.
+namespace tessera
+
+pub const VERSION: str = "0.3.0"
+
+// Building JSON
+
+pub fn text(s: str) -> std.json.Value { .Str { value: s.clone() } }
+pub fn number(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+pub fn yes_no(b: bool) -> std.json.Value { .Bool { value: b } }
+pub fn list(move items: Vec<std.json.Value>) -> std.json.Value { .List { items: items.items } }
+pub fn texts(items: Vec<str>) -> std.json.Value { list([text(i) for i in items]) }
+priv fn text_or_null(s: Option<str>) -> std.json.Value { if s is .Some(t) { text(t) } else { .Null } }
+priv fn id_or_null(id: Option<u32>) -> std.json.Value { if id is .Some(n) { number(n.to_u64()) } else { .Null } }
+
+pub fn object(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = std.json.object()
+    for f in fields { o.push(f.0, f.1) }
+    o.finish()
+}
+
+pub fn success(result: std.json.Value) -> std.json.Value { object([("ok", yes_no(true)), ("result", result.clone())]) }
+pub fn failure(message: str) -> std.json.Value { object([("ok", yes_no(false)), ("error", text(message))]) }
+
+priv fn rect_json(r: Option<tessera.core.Rect>) -> std.json.Value {
+    let .Some(b) = r else { return .Null }
+    object([("x", whole(b.x)), ("y", whole(b.y)), ("w", whole(b.w)), ("h", whole(b.h))])
+}
+priv fn whole(x: f64) -> std.json.Value { std.json.Value.from_i64(std.f64.round(x).to_i64()) }
+
+// Answering
+
+pub enum Answer {
+    /// Send this and hang up.
+    Reply { value: std.json.Value },
+    /// Send this and keep the line open for events.
+    Stream { value: std.json.Value },
+    /// The reply comes later.
+    Later,
+}
+
+/// The strings in an array. Shorter than the array if something else is in there.
+priv fn strings(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { if x.as_str() is .Some(s) { out.push(s) } } }
+    out
+}
+
+/// The words and the text that came with them, or `.None` if it isn't a request.
+pub fn parse_request(line: [u8]) -> Option<(Vec<str>, str)> {
+    let v = try { std.json.Value.parse_bytes(line)? } catch { std.json.Bad { .. } => return .None }
+    let .Some(raw) = v.get_view("args") else { return .None }
+    if !raw.is_array() { return .None }
+    let args = strings(raw)
+    if args.len() != raw.len() { return .None }
+    let input = if v.get_view("input") is .Some(t) { t.as_str() ?? "" } else { "" }
+    .Some((args, input))
+}
+
+pub fn Wm.answer(mut wm: Wm, raw: Vec<str>, input: str, fd: i32) -> Answer needs { Outside } {
+    try { wm.respond(raw, input, fd)? } catch { tessera.core.Invalid { message } => .Reply { value: failure(message) } }
+}
+
+priv fn event_kinds() -> Vec<str> { ["focus", "layout", "window-added", "window-removed", "workspace"] }
+
+priv fn Wm.respond(mut wm: Wm, raw: Vec<str>, input: str, fd: i32) -> Answer needs { Outside } fails { tessera.core.Invalid } {
+    let args = [a.clone() for a in raw if a != "--dry-run"]
+    let dry = args.len() != raw.len()
+    if args.is_empty() { fail tessera.core.Invalid { message: "empty request" } }
+    let rest = args.slice(1, args.len())
+    let result: std.json.Value = match args[0] {
+        "ping" => object([("version", text(VERSION)), ("pid", number(Mac.pid().to_u64())), ("config", text(wm.path))])
+        "stats" => {
+            if rest.contains("--reset") { wm.stats = Stats.new() }
+            wm.stats.json()
+        }
+        "settings" => {
+            if !wm.open_settings() { fail tessera.core.Invalid { message: "the settings program is missing" } }
+            object([("opened", text("settings"))])
+        }
+        "query" | "state" => wm.snapshot(wm.state, true)
+        "windows" => wm.filtered(rest)?
+        "workspaces" => wm.workspaces_json(wm.state)
+        "focused" => {
+            let .Some(id) = wm.state.focused() else { return .Reply { value: success(.Null) } }
+            wm.window_json(wm.state, wm.state.plan(), id, true)
+        }
+        "subscribe" => {
+            for e in rest {
+                if !event_kinds().contains(e) { fail tessera.core.Invalid { message: "unknown event '$e'. Events: ${std.text.join(event_kinds(), ", ")}" } }
+            }
+            if wm.subscribers.is_empty() { wm.moment = .Some(wm.now()) }
+            wm.subscribers.push(Subscriber { fd, events: rest.clone() })
+            let kinds = if rest.is_empty() { event_kinds() } else { rest }
+            return .Stream { value: object([("event", text("subscribed")), ("events", texts(kinds))]) }
+        }
+        "batch" => wm.batch(input, dry)?
+        _ => {
+            let inv = tessera.core.Invocation.from_args(args)?
+            if dry {
+                let s = wm.state.clone()
+                let effects: Vec<str> = []
+                if s.apply(inv)? is .Some(e) { effects.push(e.describe()) }
+                return .Reply { value: success(object([("dry_run", yes_no(true)), ("effects", texts(effects)), ("state", wm.snapshot(s, false))])) }
+            }
+            if inv.command is .Exec { command, wait } {
+                if wait {
+                    shell(command)
+                    wm.waiting.push(fd)
+                    wm.wait_for_window(fd)
+                    return .Later
+                }
+            }
+            wm.perform(inv)?
+            if wm.quitting { return .Reply { value: success(object([("quitting", yes_no(true))])) } }
+            wm.refresh()
+            // Where focus ended up, so that nobody has to ask again.
+            let here = wm.state.current()
+            let focused: std.json.Value = if wm.state.focused() is .Some(id) { wm.window_json(wm.state, wm.plan, id, false) } else { .Null }
+            object([("workspace", text(here.tag)), ("layout", text(here.layouts.current().id)), ("focused", focused)])
+        }
+    }
+    .Reply { value: success(result) }
+}
+
+// Batches
+
+/// Reads a JSON array of commands (strings, or arrays of arguments), or one command per line.
+pub fn parse_batch(input: str) -> Vec<tessera.core.Invocation> fails { tessera.core.Invalid } {
+    let out: Vec<tessera.core.Invocation> = []
+    let t = input.trim()
+    if t.starts_with("[") {
+        let v = try { std.json.Value.parse(t)? } catch { std.json.Bad { .. } => fail tessera.core.Invalid { message: "the batch is not valid JSON" } }
+        if v is .List { items } {
+            for i in 0..items.len() {
+                let one = try { read_item(items[i])? } catch {
+                    tessera.core.Invalid { message } => fail tessera.core.Invalid { message: "command ${i + 1}: $message" }
+                }
+                out.push(one)
+            }
+        }
+    } else {
+        let lines = input.split("\n")
+        for i in 0..lines.len() {
+            let l = lines[i].trim()
+            if l.is_empty() || l.starts_with("#") { continue }
+            let one = try { tessera.core.Invocation.parse(l)? } catch {
+                tessera.core.Invalid { message } => fail tessera.core.Invalid { message: "line ${i + 1}: $message" }
+            }
+            out.push(one)
+        }
+    }
+    if out.is_empty() { fail tessera.core.Invalid { message: "batch is empty: pass commands on stdin" } }
+    out
+}
+
+priv fn read_item(v: std.json.Value) -> tessera.core.Invocation fails { tessera.core.Invalid } {
+    if v.as_str() is .Some(s) { return tessera.core.Invocation.parse(s)? }
+    let args = if v.is_array() { strings(v) } else { [] }
+    if args.is_empty() || args.len() != v.len() { fail tessera.core.Invalid { message: "must be a string or an array of strings" } }
+    tessera.core.Invocation.from_args(args)?
+}
+
+/// Tries every command on a copy of the model. Only if they all apply does anything change, and
+/// then one refresh does it all.
+priv fn Wm.batch(mut wm: Wm, input: str, dry: bool) -> std.json.Value needs { Outside } fails { tessera.core.Invalid } {
+    let invs = parse_batch(input)?
+    let s = wm.state.clone()
+    let effects: Vec<tessera.core.Effect> = []
+    for i in 0..invs.len() {
+        try { if s.apply(invs[i])? is .Some(e) { effects.push(e.clone()) } } catch {
+            tessera.core.Invalid { message } => fail tessera.core.Invalid { message: "command ${i + 1} failed, nothing was applied: $message" }
+        }
+    }
+    let described = texts([e.describe() for e in effects])
+    let count = number(invs.len())
+    if dry {
+        return object([("dry_run", yes_no(true)), ("commands", count), ("effects", described), ("state", wm.snapshot(s, false))])
+    }
+    wm.state = move s
+    wm.dirty = true
+    for e in effects { wm.run(e)? }
+    wm.refresh()
+    object([("applied", count), ("effects", described), ("state", wm.snapshot(wm.state, false))])
+}
+
+// Events
+
+pub fn Wm.now(wm: Wm) -> Moment {
+    let here = wm.state.current()
+    Moment {
+        focused: wm.state.focused()
+        workspace: here.tag.clone()
+        visible: [wm.state.workspaces[s.workspace].tag.clone() for s in wm.state.screens]
+        layout: here.layouts.current().id.clone()
+    }
+}
+
+/// Tells subscribers what changed since the last refresh.
+pub fn Wm.tell_changes(mut wm: Wm) needs { Mac } {
+    if wm.subscribers.is_empty() { return }
+    let now = wm.now()
+    let old = std.mem.replace(mut wm.moment, .Some(now.clone()))
+    let .Some(was) = old else { return }
+    if was == now { return }
+    if now.workspace != was.workspace || now.visible != was.visible {
+        wm.tell("workspace", object([("event", text("workspace")), ("workspace", text(now.workspace)), ("visible", texts(now.visible)), ("screen", number(wm.state.focused_screen + 1))]))
+    }
+    if now.focused != was.focused {
+        let w: std.json.Value = if now.focused is .Some(id) { wm.window_json(wm.state, wm.plan, id, false) } else { .Null }
+        wm.tell("focus", object([("event", text("focus")), ("window", w)]))
+    }
+    if now.layout != was.layout && now.workspace == was.workspace {
+        wm.tell("layout", object([("event", text("layout")), ("workspace", text(now.workspace)), ("layout", text(now.layout))]))
+    }
+}
+
+/// Sends an event to everyone who asked for it. Whoever has gone away is dropped.
+pub fn Wm.tell(mut wm: Wm, kind: str, event: std.json.Value) needs { Mac } {
+    if wm.subscribers.is_empty() { return }
+    let gone: Vec<i32> = []
+    for s in wm.subscribers {
+        if !s.events.is_empty() && !s.events.contains(kind) { continue }
+        if !Mac.send(s.fd, "${event.encode()}\n") { gone.push(s.fd) }
+    }
+    for fd in gone { wm.hang_up(fd) }
+}
+
+/// A window entered the model: `exec --wait` clients and subscribers want to know.
+pub fn Wm.appeared(mut wm: Wm, id: u32) needs { Mac } {
+    if wm.waiting.is_empty() && wm.subscribers.is_empty() { return }
+    let w = wm.window_json(wm.state, wm.state.plan(), id, false)
+    for fd in std.mem.replace(mut wm.waiting, []) { finish(fd, success(w)) }
+    wm.tell("window-added", object([("event", text("window-added")), ("window", w)]))
+}
+
+// Snapshots. `live` asks the apps for titles and floating frames again, which takes a few
+// milliseconds; otherwise the last known ones do.
+
+priv fn base_json(id: u32, w: Window, live: bool) -> Vec<(str, std.json.Value)> needs { Mac } {
+    let title = if live { Mac.title(id) } else { "" }
+    if title.is_empty() { title = w.facts.title.clone() }
+    [
+        ("id", number(id.to_u64())), ("app", text(w.facts.app)), ("bundle_id", text_or_null(w.facts.bundle)),
+        ("pid", number(w.pid.to_u64())), ("title", text(title)),
+    ]
+}
+
+pub fn Wm.window_json(wm: Wm, s: tessera.core.StackSet, plan: tessera.core.Plan, id: u32, live: bool) -> std.json.Value needs { Mac } {
+    let .Some(w) = wm.windows.get_view(id) else { return .Null }
+    let .Some(i) = s.owner_of(id) else { return .Null }
+    let visible = s.screen_showing(i).is_some()
+    let floating = s.is_floating(id)
+    let frame: Option<tessera.core.Rect> = .None
+    if visible {
+        for p in plan.place { if p.id == id { frame = .Some(p.rect) } }
+        if frame.is_none() && floating { frame = if live { Mac.frame(id) } else { w.frame } }
+    }
+    let f = base_json(id, w, live)
+    f.push(("workspace", text(s.workspaces[i].tag)))
+    f.push(("index", number(s.workspaces[i].windows().find_index { x => x == id } ?? 0)))
+    f.push(("floating", yes_no(floating)))
+    f.push(("visible", yes_no(visible)))
+    f.push(("focused", yes_no(s.focused() == .Some(id))))
+    f.push(("scratchpad", text_or_null(s.pad_of(id))))
+    f.push(("frame", rect_json(frame)))
+    object(f)
+}
+
+priv fn Wm.windows_json(wm: Wm, s: tessera.core.StackSet, live: bool) -> Vec<std.json.Value> needs { Mac } {
+    let plan = s.plan()
+    let out: Vec<std.json.Value> = []
+    for ws in s.workspaces { for id in ws.windows() { if wm.windows.contains(id) { out.push(wm.window_json(s, plan, id, live)) } } }
+    let stashed = s.stashed.items_view().to_vec()
+    stashed.sort()
+    for id in stashed {
+        let .Some(w) = wm.windows.get_view(id) else { continue }
+        let f = base_json(id, w, live)
+        f.append_move([("workspace", .Null), ("visible", yes_no(false)), ("floating", yes_no(true)), ("focused", yes_no(false)),
+            ("frame", .Null), ("scratchpad", text_or_null(s.pad_of(id)))])
+        out.push(object(f))
+    }
+    let asleep = wm.dormant.keys()
+    asleep.sort()
+    for id in asleep {
+        let .Some(w) = wm.windows.get_view(id) else { continue }
+        let f = base_json(id, w, live)
+        f.append_move([("workspace", text_or_null(wm.dormant.get_cloned(id))), ("visible", yes_no(false)), ("floating", yes_no(false)),
+            ("focused", yes_no(false)), ("frame", .Null), ("minimized_or_hidden", yes_no(true))])
+        out.push(object(f))
+    }
+    out
+}
+
+priv fn Wm.workspaces_json(wm: Wm, s: tessera.core.StackSet) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for i in 0..s.workspaces.len() {
+        let ws = s.workspaces[i]
+        let screen = s.screen_showing(i)
+        out.push(object([
+            ("tag", text(ws.tag)), ("visible", yes_no(screen.is_some())), ("current", yes_no(i == s.current_index())),
+            ("screen", if screen is .Some(n) { number(n + 1) } else { .Null }),
+            ("layout", text(ws.layouts.current().id)), ("layouts", texts(ws.layouts.ids())),
+            ("windows", list([number(w.to_u64()) for w in ws.windows()])), ("focused", id_or_null(ws.focused())),
+        ]))
+    }
+    list(out)
+}
+
+pub fn Wm.snapshot(wm: Wm, s: tessera.core.StackSet, live: bool) -> std.json.Value needs { Mac } {
+    let screens: Vec<std.json.Value> = []
+    for i in 0..s.screens.len() {
+        let sc = s.screens[i]
+        screens.push(object([("screen", number(i + 1)), ("frame", rect_json(.Some(sc.area))), ("workspace", text(s.workspaces[sc.workspace].tag)),
+            ("focused", yes_no(i == s.focused_screen))]))
+    }
+    let pads: Vec<std.json.Value> = []
+    for p in wm.config.pads {
+        let id = s.pads.get_cloned(p.spec.name)
+        let visible = if id is .Some(n) { s.is_visible(n) } else { false }
+        pads.push(object([("name", text(p.spec.name)), ("window", id_or_null(id)), ("visible", yes_no(visible)), ("command", text_or_null(p.spec.command))]))
+    }
+    object([
+        ("focused", object([("screen", number(s.focused_screen + 1)), ("workspace", text(s.current().tag)), ("window", id_or_null(s.focused()))])),
+        ("screens", list(screens)), ("workspaces", wm.workspaces_json(s)), ("windows", list(wm.windows_json(s, live))),
+        ("scratchpads", list(pads)), ("config", object([("path", text(wm.path)), ("warnings", texts(wm.config.warnings))])),
+    ])
+}
+
+/// `windows [--app NAME] [--title REGEX] [--workspace TAG] [--visible] [--floating]`
+priv fn Wm.filtered(wm: Wm, args: Vec<str>) -> std.json.Value needs { Mac } fails { tessera.core.Invalid } {
+    let app = ""
+    let tag = ""
+    let title: Option<regex.Matcher> = .None
+    let visible = false
+    let floating = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--visible" { visible = true; continue }
+        if a == "--floating" { floating = true; continue }
+        if a != "--app" && a != "--title" && a != "--workspace" {
+            fail tessera.core.Invalid { message: "unknown option '$a'. Use --app, --title, --workspace, --visible, --floating" }
+        }
+        let .Some(v) = args.get_cloned(i) else { fail tessera.core.Invalid { message: "$a needs a value" } }
+        i += 1
+        if a == "--app" { app = v.lower() } else if a == "--workspace" { tag = v } else {
+            title = compile("(?i)$v")
+            if title.is_none() { fail tessera.core.Invalid { message: "'$v' is not a valid regular expression" } }
+        }
+    }
+    let out: Vec<std.json.Value> = []
+    for w in wm.windows_json(wm.state, true) {
+        if !app.is_empty() && field(w, "app").lower() != app && field(w, "bundle_id").lower() != app { continue }
+        if !tag.is_empty() && field(w, "workspace") != tag { continue }
+        if title is .Some(t) { if !t.is_match_bytes_at(field(w, "title"), 0) { continue } }
+        if visible && !is_set(w, "visible") { continue }
+        if floating && !is_set(w, "floating") { continue }
+        out.push(w.clone())
+    }
+    list(out)
+}
+
+priv fn field(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+priv fn is_set(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false } }

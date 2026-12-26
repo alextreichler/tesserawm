@@ -1,0 +1,123 @@
+/// The config file, loaded and ready to use: patterns compiled, built-in rules added.
+namespace tessera
+
+/// What to do with a new window. `.None` for the workspace means the current one.
+@derive(Eq, Show)
+pub enum Decision {
+    Ignore,
+    Manage { float: bool, on: Option<str> },
+}
+
+/// What rules can look at.
+@derive(Eq, Show)
+pub struct Facts { pub app: str, pub bundle: Option<str>, pub title: str }
+
+/// `app` matches a bundle id or app name exactly. With both, both have to match.
+pub struct Match { priv app: Option<str>, priv title: Option<regex.Matcher> }
+
+pub struct Rule { priv what: Match, priv decision: Decision }
+
+pub struct Pad { pub spec: tessera.core.Scratchpad, priv what: Match }
+
+pub struct Config {
+    pub settings: tessera.core.Settings,
+    pub rules: Vec<Rule>,
+    pub pads: Vec<Pad>,
+    /// Problems worth telling the user about; the rest of the file is in use.
+    pub warnings: Vec<str>,
+}
+
+pub fn compile(pattern: str) -> Option<regex.Matcher> {
+    try { .Some(regex.Matcher.compile(pattern, regex.CompileOptions {})?) } catch { regex.Refused { .. } => .None }
+}
+
+pub fn Match.is_empty(m: Match) -> bool { m.app.is_none() && m.title.is_none() }
+
+pub fn Match.fits(m: Match, f: Facts) -> bool {
+    if m.app is .Some(a) { if a != f.app && f.bundle != .Some(a.clone()) { return false } }
+    if m.title is .Some(t) { if !t.is_match_bytes_at(f.title, 0) { return false } }
+    !m.is_empty()
+}
+
+/// Apps that are almost always better left floating. The user's own rules come first.
+priv fn built_in_rules() -> Vec<Rule> {
+    let floating = [
+        "com.apple.systempreferences", "com.apple.SystemPreferences", "com.apple.calculator",
+        "com.apple.ActivityMonitor", "com.apple.archiveutility",
+        // Screenshot tools: their pinned shots and editors sit above your windows.
+        "org.flameshot", "pl.maketheweb.cleanshotx", "cc.ffitch.shottr", "com.apple.screenshot.launcher",
+    ]
+    let out = [Rule { what: Match { app: .Some(a.clone()), title: .None }, decision: .Manage { float: true, on: .None } } for a in floating]
+    out.push(Rule { what: Match { app: .Some("com.apple.finder"), title: compile("^(Copy|Move|Info)") }, decision: .Manage { float: true, on: .None } })
+    out
+}
+
+/// Compiles a title pattern. `.None` means that it's broken, and the warning is in `w`.
+priv fn matching(where_: str, app: Option<str>, title: Option<str>, mut w: Vec<str>) -> Option<Match> {
+    let .Some(pattern) = title else { return .Some(Match { app: app.clone(), title: .None }) }
+    let m = compile(pattern)
+    if m.is_none() {
+        w.push("$where_ '$pattern' is not a valid regular expression")
+        return .None
+    }
+    .Some(Match { app: app.clone(), title: move m })
+}
+
+pub fn Config.new(move settings: tessera.core.Settings) -> Config {
+    let warnings = settings.warnings.clone()
+    let rules: Vec<Rule> = []
+    for r in settings.rules {
+        let decision: Decision = if r.ignore { .Ignore } else {
+            // A rule that only names a workspace tiles; one that says nothing floats.
+            .Manage { float: r.float ?? r.workspace.is_none(), on: r.workspace.clone() }
+        }
+        let what = matching("rule title", r.app, r.title, mut warnings)
+        if move what is .Some(m) { rules.push(Rule { what: move m, decision }) }
+    }
+    rules.append_move(built_in_rules())
+    let pads: Vec<Pad> = []
+    for p in settings.scratchpads {
+        let what = matching("scratchpads.${p.name}.title", p.app, p.title, mut warnings)
+        if move what is .Some(m) { pads.push(Pad { spec: p.clone(), what: move m }) }
+    }
+    Config { settings: move settings, rules: move rules, pads: move pads, warnings }
+}
+
+pub fn Config.defaults() -> Config { Config.new(tessera.core.Settings.defaults()) }
+
+/// A missing file means the defaults; a broken one fails with what is wrong.
+pub fn Config.load(path: str) -> Config needs { std.sys.Fs } fails { tessera.core.Invalid } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return Config.defaults() }
+            fail tessera.core.Invalid { message: "can't read it: $kind" }
+        }
+        std.Malformed { .. } => fail tessera.core.Invalid { message: "it isn't UTF-8 text" }
+    }
+    Config.new(tessera.core.Settings.parse(text)?)
+}
+
+pub fn Config.decide(c: Config, f: Facts, default_float: bool) -> Decision {
+    for r in c.rules { if r.what.fits(f) { return r.decision.clone() } }
+    .Manage { float: default_float, on: .None }
+}
+
+/// Should this new window play the scratchpad? `launched`: its command just ran.
+pub fn Pad.claims(p: Pad, f: Facts, launched: bool) -> bool {
+    if launched { return p.what.is_empty() || p.what.fits(f) }
+    p.spec.title.is_some() && p.what.fits(f)
+}
+
+pub fn Config.problem(c: Config) -> Option<str> {
+    if c.warnings.is_empty() { return .None }
+    .Some("${c.warnings.len()} config warning(s); run `tessera config check`")
+}
+
+/// $TESSERA_CONFIG, else $XDG_CONFIG_HOME/tessera/tessera.toml, else ~/.config/tessera/tessera.toml.
+pub fn config_path() -> str needs { std.sys.Env } {
+    let own = std.os.env("TESSERA_CONFIG") ?? ""
+    if !own.is_empty() { return own }
+    let base = std.os.env("XDG_CONFIG_HOME") ?? ""
+    if base.is_empty() { base = "${std.os.env("HOME") ?? ""}/.config" }
+    "$base/tessera/tessera.toml"
+}

@@ -1,0 +1,394 @@
+/// The command language shared by key bindings, the config file, the CLI and batches.
+/// Parsing and changing the model are pure; only an `Effect` touches the outside world.
+namespace tessera.core
+
+@derive(Copy, Eq, Show)
+pub enum Target { Next, Prev, Index { at: u64 } }
+
+@derive(Copy, Eq, Show)
+pub enum Switch { Toggle, On, Off }
+
+@derive(Eq, Show)
+pub enum Command {
+    Nothing,
+    Focus { to: Direction },
+    FocusMain,
+    FocusWindow { id: u32 },
+    FocusSide { left: bool },
+    FocusBack,
+    Swap { to: Direction },
+    SwapSide { left: bool },
+    SwapWith { id: u32 },
+    Promote,
+    Rotate { to: Direction },
+    Workspace { tag: str },
+    WorkspaceCycle { to: Direction },
+    WorkspaceBack,
+    MoveToWorkspace { tag: str, follow: bool },
+    Screen { to: Target },
+    MoveToScreen { to: Target, follow: bool },
+    LayoutCycle { to: Direction },
+    LayoutSet { id: str },
+    LayoutMessage { message: Message },
+    Resize { grow: bool },
+    Float { to: Switch },
+    Order { ids: Vec<u32> },
+    Scratchpad { name: str },
+    ScratchpadClaim { name: str },
+    ScratchpadRelease,
+    Close,
+    Exec { command: str, wait: bool },
+    Reload,
+    Retile,
+    Quit,
+}
+
+/// A command, and the window to use instead of the focused one.
+@derive(Eq, Show)
+pub struct Invocation { pub command: Command, pub window: Option<u32> = .None }
+
+/// What the backend does once the model has changed.
+@derive(Eq, Show)
+pub enum Effect {
+    Close { id: u32 },
+    /// A scratchpad was toggled but no window plays it yet.
+    LaunchPad { name: str },
+    Exec { command: str, wait: bool },
+    Reload,
+    Retile,
+    Quit,
+}
+
+pub fn Effect.describe(e: Effect) -> str {
+    match e {
+        .Close { id } => "close $id"
+        .LaunchPad { name } => "launch scratchpad $name"
+        .Exec { command, .. } => "exec $command"
+        .Reload => "reload"
+        .Retile => "retile"
+        .Quit => "quit"
+    }
+}
+
+priv fn window_id(s: str) -> Option<u32> {
+    try { .Some(std.num.parse_u32(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+/// Parses a line such as `move-to-workspace 3 --follow`. `exec` keeps the rest of the line as
+/// it is, so shell quoting survives.
+pub fn Invocation.parse(text: str) -> Invocation fails { Invalid } {
+    let t = text.trim()
+    if t == "exec" || t.starts_with("exec ") {
+        let rest = t[4..t.len()].trim()
+        let wait = rest.starts_with("--wait ")
+        if wait { rest = rest[7..rest.len()].trim() }
+        if rest.is_empty() { fail Invalid { message: "exec needs a shell command" } }
+        return Invocation { command: .Exec { command: rest, wait } }
+    }
+    Invocation.from_args([w.clone() for w in t.replace("\t", " ").split(" ") if !w.is_empty()])?
+}
+
+priv fn one(name: str, rest: Vec<str>, choices: str) -> str fails { Invalid } {
+    if rest.len() != 1 { fail Invalid { message: "usage: $name $choices" } }
+    rest[0].clone()
+}
+
+priv fn target(s: str) -> Target fails { Invalid } {
+    match s {
+        "next" => .Next
+        "prev" | "previous" => .Prev
+        _ => {
+            let n = window_id(s) ?? 0
+            if n == 0 { fail Invalid { message: "screen must be next, prev or a number from 1" } }
+            .Index { at: n.to_u64() - 1 }
+        }
+    }
+}
+
+/// Parses arguments that are already split, as the CLI sends them.
+pub fn Invocation.from_args(raw: Vec<str>) -> Invocation fails { Invalid } {
+    let args: Vec<str> = []
+    let window: Option<u32> = .None
+    let follow = false
+    let wait = false
+    let i: u64 = 0
+    while i < raw.len() {
+        let a = raw[i].clone()
+        i += 1
+        if args.len() > 0 && args[0] == "exec" {
+            if args.len() == 1 && a == "--wait" { wait = true } else { args.push(a) }
+        } else if a == "--window" || a == "-w" {
+            window = window_id(raw.get_cloned(i) ?? "")
+            if window.is_none() { fail Invalid { message: "--window needs a numeric window id" } }
+            i += 1
+        } else if a == "--follow" {
+            follow = true
+        } else if a == "--wait" {
+            wait = true
+        } else {
+            args.push(a)
+        }
+    }
+    if args.is_empty() { fail Invalid { message: "empty command" } }
+    let name = args[0].clone()
+    let rest = args.slice(1, args.len())
+    let command = parse_command(name, rest, follow, wait, window.is_some())?
+    if window.is_some() && !takes_window(name) { fail Invalid { message: "$name does not take --window" } }
+    Invocation { command, window }
+}
+
+priv fn takes_window(name: str) -> bool {
+    for s in command_specs() { if s.name == name { return s.takes_window } }
+    false
+}
+
+priv fn bare(name: str, rest: Vec<str>, move c: Command) -> Command fails { Invalid } {
+    if !rest.is_empty() { fail Invalid { message: "$name takes no arguments" } }
+    c
+}
+
+priv fn parse_command(name: str, rest: Vec<str>, follow: bool, wait: bool, has_window: bool) -> Command fails { Invalid } {
+    match name {
+        "none" | "nop" => bare(name, rest, .Nothing)?
+        "promote" => bare(name, rest, .Promote)?
+        "close" => bare(name, rest, .Close)?
+        "reload" => bare(name, rest, .Reload)?
+        "retile" => bare(name, rest, .Retile)?
+        "quit" => bare(name, rest, .Quit)?
+        "focus" => {
+            let usage = "up|down|left|right|back|main|<window-id>"
+            let a = one(name, rest, usage)?
+            match a {
+                "up" => .Focus { to: .Up }
+                "down" => .Focus { to: .Down }
+                "left" => .FocusSide { left: true }
+                "right" => .FocusSide { left: false }
+                "main" => .FocusMain
+                "back" | "last" | "previous" => .FocusBack
+                _ => {
+                    let .Some(id) = window_id(a) else { fail Invalid { message: "usage: focus $usage" } }
+                    .FocusWindow { id }
+                }
+            }
+        }
+        "swap" => {
+            let usage = "up|down|left|right|<window-id>"
+            let a = one(name, rest, usage)?
+            match a {
+                "up" => .Swap { to: .Up }
+                "down" => .Swap { to: .Down }
+                "left" => .SwapSide { left: true }
+                "right" => .SwapSide { left: false }
+                _ => {
+                    let .Some(id) = window_id(a) else { fail Invalid { message: "usage: swap $usage" } }
+                    .SwapWith { id }
+                }
+            }
+        }
+        "rotate" => match one(name, rest, "up|down")? {
+            "up" => .Rotate { to: .Up }
+            "down" => .Rotate { to: .Down }
+            _ => fail Invalid { message: "usage: rotate up|down" }
+        }
+        "workspace" => {
+            let tag = one(name, rest, "<tag>|next|prev|back")?
+            match tag {
+                "next" => .WorkspaceCycle { to: .Down }
+                "prev" | "previous" => .WorkspaceCycle { to: .Up }
+                "back" => .WorkspaceBack
+                _ => .Workspace { tag }
+            }
+        }
+        "move-to-workspace" => .MoveToWorkspace { tag: one(name, rest, "<tag> [--follow]")?, follow }
+        "screen" => .Screen { to: target(one(name, rest, "next|prev|<n>")?)? }
+        "move-to-screen" => .MoveToScreen { to: target(one(name, rest, "next|prev|<n> [--follow]")?)?, follow }
+        "layout" => {
+            let id = one(name, rest, "next|prev|<name>|rotate|mirror")?
+            match id {
+                "next" => .LayoutCycle { to: .Down }
+                "prev" | "previous" => .LayoutCycle { to: .Up }
+                "rotate" => .LayoutMessage { message: .Rotate }
+                "mirror" => .LayoutMessage { message: .Mirror }
+                _ => .LayoutSet { id }
+            }
+        }
+        "resize" => match one(name, rest, "grow|shrink|reset")? {
+            "grow" | "wider" | "bigger" => .Resize { grow: true }
+            "shrink" | "narrower" | "smaller" => .Resize { grow: false }
+            "reset" => .LayoutMessage { message: .ResetSizes }
+            _ => fail Invalid { message: "usage: resize grow|shrink|reset" }
+        }
+        "main" => match one(name, rest, "grow|shrink|more|fewer")? {
+            "grow" => .LayoutMessage { message: .ExpandMain }
+            "shrink" => .LayoutMessage { message: .ShrinkMain }
+            "more" => .LayoutMessage { message: .IncMain }
+            "fewer" => .LayoutMessage { message: .DecMain }
+            _ => fail Invalid { message: "usage: main grow|shrink|more|fewer" }
+        }
+        "float" => match rest.get_cloned(0) ?? "toggle" {
+            "toggle" => .Float { to: .Toggle }
+            "on" => .Float { to: .On }
+            "off" => .Float { to: .Off }
+            _ => fail Invalid { message: "usage: float toggle|on|off" }
+        }
+        "order" => {
+            let ids: Vec<u32> = []
+            for r in rest { if window_id(r) is .Some(id) { ids.push(id) } }
+            if ids.is_empty() || ids.len() != rest.len() { fail Invalid { message: "usage: order <window-id>..." } }
+            .Order { ids }
+        }
+        "scratchpad" => {
+            if rest.len() == 1 && rest[0] == "release" { return .ScratchpadRelease }
+            if rest.len() == 1 && !has_window { return .Scratchpad { name: rest[0].clone() } }
+            if rest.len() == 2 && rest[0] == "claim" { return .ScratchpadClaim { name: rest[1].clone() } }
+            fail Invalid { message: "usage: scratchpad <name> | scratchpad claim <name> | scratchpad release" }
+        }
+        "exec" => {
+            if rest.is_empty() { fail Invalid { message: "exec needs a shell command" } }
+            .Exec { command: std.text.join(rest, " "), wait }
+        }
+        _ => {
+            let names = std.text.join([s.name.clone() for s in command_specs()], ", ")
+            fail Invalid { message: "unknown command '$name'. Commands: $names" }
+        }
+    }
+}
+
+// Applying
+
+priv fn known(s: StackSet, w: u32) -> u32 fails { Invalid } {
+    if !s.contains(w) { fail Invalid { message: "no window with id $w" } }
+    w
+}
+
+priv fn subject(s: StackSet, inv: Invocation) -> u32 fails { Invalid } {
+    if inv.window is .Some(w) { return known(s, w)? }
+    let .Some(w) = s.focused() else { fail Invalid { message: "no focused window" } }
+    w
+}
+
+priv fn screen_index(s: StackSet, t: Target) -> u64 fails { Invalid } {
+    let n = s.screens.len()
+    match t {
+        .Next => (s.focused_screen + 1) % n
+        .Prev => (s.focused_screen + n - 1) % n
+        .Index { at } => {
+            if at >= n { fail Invalid { message: "no screen ${at + 1}; there are $n" } }
+            at
+        }
+    }
+}
+
+priv fn check_tag(s: StackSet, tag: str) fails { Invalid } {
+    if s.index_of_tag(tag).is_none() {
+        let tags = std.text.join([ws.tag.clone() for ws in s.workspaces], ", ")
+        fail Invalid { message: "no workspace '$tag'. Workspaces: $tags" }
+    }
+}
+
+priv fn check_pad(s: StackSet, name: str) fails { Invalid } {
+    if s.pad_sizes.contains(name) { return }
+    let names = s.pad_sizes.keys()
+    names.sort()
+    if names.is_empty() {
+        fail Invalid { message: "no scratchpad '$name'. Define one in the config file under [scratchpads.$name]" }
+    }
+    fail Invalid { message: "no scratchpad '$name'. Scratchpads: ${std.text.join(names, ", ")}" }
+}
+
+/// Applies a command to the model. If it fails, the model has not changed.
+pub fn StackSet.apply(mut s: StackSet, inv: Invocation) -> Option<Effect> fails { Invalid } {
+    match inv.command {
+        .Nothing => {}
+        .Focus { to } => s.edit_current { mut st => st.move_focus(to) }
+        .FocusMain => { if s.current().windows().get_cloned(0) is .Some(w) { s.focus_window(w) } }
+        .FocusWindow { id } => s.focus_window(known(s, id)?)
+        .FocusBack => { if s.previously_focused() is .Some(w) { s.focus_window(w) } }
+        .FocusSide { left } => {
+            let near: Option<u32> = if s.focused() is .Some(w) { s.neighbor(w, left) } else { .None }
+            if near is .Some(n) { s.focus_window(n) } else if s.screen_beside(left) is .Some(i) { s.focus_screen(i) }
+        }
+        .Swap { to } => {
+            if inv.window is .Some(w) { s.focus_window(known(s, w)?) }
+            s.edit_current { mut st => st.swap(to) }
+        }
+        .SwapSide { left } => {
+            let w = subject(s, inv)?
+            if s.neighbor(w, left) is .Some(n) {
+                s.swap(w, n)
+            } else if s.screen_beside(left) is .Some(i) {
+                s.move_to_screen(w, i)
+                s.focus_window(w)
+            }
+        }
+        .SwapWith { id } => {
+            let other = known(s, id)?
+            s.swap(subject(s, inv)?, other)
+        }
+        .Promote => s.edit_current { mut st => st.promote() }
+        .Rotate { to } => s.edit_current { mut st => st.rotate(to) }
+        .Workspace { tag } => {
+            check_tag(s, tag)?
+            s.focus_tag(tag)
+        }
+        .WorkspaceCycle { to } => s.cycle_tag(to)
+        .WorkspaceBack => s.focus_previous_tag()
+        .MoveToWorkspace { tag, follow } => {
+            let w = subject(s, inv)?
+            check_tag(s, tag)?
+            s.move_to_tag(w, tag)
+            if follow { s.focus_window(w) }
+        }
+        .Screen { to } => s.focus_screen(screen_index(s, to)?)
+        .MoveToScreen { to, follow } => {
+            let w = subject(s, inv)?
+            s.move_to_screen(w, screen_index(s, to)?)
+            if follow { s.focus_window(w) }
+        }
+        .LayoutCycle { to } => {
+            let at = s.current_index()
+            s.workspaces[at].layouts.cycle(to)
+        }
+        .LayoutSet { id } => {
+            let at = s.current_index()
+            if !s.workspaces[at].layouts.select(id) {
+                let ids = std.text.join(s.workspaces[at].layouts.ids(), ", ")
+                fail Invalid { message: "no layout '$id' on this workspace. Layouts: $ids" }
+            }
+        }
+        .LayoutMessage { message } => s.send(message)
+        .Resize { grow } => {
+            if !s.resize_focused(grow) { fail Invalid { message: "the focused window is floating: drag its edges to resize it" } }
+        }
+        .Float { to } => {
+            let w = subject(s, inv)?
+            s.set_floating(w, match to { .On => true, .Off => false, .Toggle => !s.is_floating(w) })
+        }
+        .Order { ids } => {
+            let here = s.current().windows()
+            for id in ids {
+                if !here.contains(id) { fail Invalid { message: "window $id is not on the current workspace '${s.current().tag}'" } }
+            }
+            s.edit_current { mut st => st.reorder(ids) }
+        }
+        .Scratchpad { name } => {
+            check_pad(s, name)?
+            if !s.toggle_pad(name) { return .Some(.LaunchPad { name: name.clone() }) }
+        }
+        .ScratchpadClaim { name } => {
+            check_pad(s, name)?
+            s.claim_pad(name, subject(s, inv)?)
+        }
+        .ScratchpadRelease => {
+            let w = subject(s, inv)?
+            if s.pad_of(w).is_none() { fail Invalid { message: "window $w is not a scratchpad" } }
+            s.release_pad(w)
+        }
+        .Close => return .Some(.Close { id: subject(s, inv)? })
+        .Exec { command, wait } => return .Some(.Exec { command: command.clone(), wait })
+        .Reload => return .Some(.Reload)
+        .Retile => return .Some(.Retile)
+        .Quit => return .Some(.Quit)
+    }
+    .None
+}

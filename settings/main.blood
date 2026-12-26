@@ -1,0 +1,245 @@
+/// The settings window. Every change is saved a moment later, and the window manager applies it
+/// as soon as it sees the file change.
+namespace tessera.settings
+
+pub enum Msg {
+    Tab { at: u64 },
+    OpenMod,
+    OpenLayout,
+    PickMod { at: u64 },
+    PickLayout { at: u64 },
+    ToggleLayout { at: u64 },
+    Flip { flag: Flag },
+    Slide { what: Amount, to: f64 },
+    Type { into: Entry, change: ui.FieldChange },
+    TypeKeys { at: u64, change: ui.FieldChange },
+    TypeCommand { at: u64, change: ui.FieldChange },
+    AddKey,
+    RemoveKey { at: u64 },
+    ApplyKeys,
+    Save { edit: u64 },
+    OpenFile,
+}
+
+priv const DARK: ui.tokens.Theme = ui.tokens.Theme.Dark
+
+priv fn plain(mut v: ui.View<Msg>, size: f32, faded: bool) -> ui.StyleId {
+    v.style(ui.Style.plain().with_font(ui.Font.sized(size, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(if faded { 0x9aa0b5 } else { 0xe6e8f0 }, 1.0)))
+}
+
+priv fn note(mut v: ui.View<Msg>, key: str, s: str) {
+    let st = plain(mut v, 12.0, true)
+    v.text(key, s, st)
+}
+
+/// A label on the left and a control on the right.
+priv fn line(mut v: ui.View<Msg>, key: str, label: str, control: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { gap: 12.0, align: .Center, h: .Fixed { pt: 34.0 }, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        let st = plain(mut v, 13.0, false)
+        v.text("label", label, st)
+        v.spacer("space", .Fill, .Fixed { pt: 1.0 })
+        control(mut v)
+    }
+}
+
+/// The switch draws its own label, and clicking anywhere on the line flips it.
+priv fn switch_line(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    ui.kit.switch(mut v, key, label, on, move msg, DARK)
+}
+
+priv fn flag(mut v: ui.View<Msg>, key: str, label: str, on: bool, f: Flag) {
+    switch_line(mut v, key, label, on, Msg.Flip { flag: f })
+}
+
+priv fn amount(mut v: ui.View<Msg>, f: Form, key: str, label: str, what: Amount, low: f32, high: f32, step: f32) {
+    let now = f.amount(what)
+    let share = high <= 1.0
+    let shown = if share { "${std.f64.round(now * 100.0).to_i64()}%" } else { "${std.f64.round(now).to_i64()} pt" }
+    line(mut v, key, label) { mut v =>
+        ui.kit.slider(mut v, "slider", label, now.to_f32(), ui.kit.SliderSpec { min: low, max: high, step, width: 200.0 }, DARK) { x => Msg.Slide { what, to: x.to_f64() } }
+        v.col("shown", ui.Box { w: .Fixed { pt: 44.0 } }) { mut v => note(mut v, "value", shown) }
+    }
+}
+
+priv fn general(f: Form, mut v: ui.View<Msg>) {
+    let names = [m.1.clone() for m in mods()]
+    let at = mods().find_index { m => m.0 == f.s.mod }
+    line(mut v, "mod", "Modifier (\"mod\" in key bindings)") { mut v =>
+        v.col("w", ui.Box { w: .Fixed { pt: 220.0 } }) { mut v =>
+            ui.kit.select(mut v, "select", f.s.mod, names, at, f.mod_open, DARK, Msg.OpenMod) { i => Msg.PickMod { at: i } }
+        }
+    }
+    line(mut v, "terminal", "Terminal command") { mut v =>
+        v.col("w", ui.Box { w: .Fixed { pt: 320.0 } }) { mut v =>
+            ui.kit.field(mut v, "field", "Terminal command", f.terminal, DARK) { move c => Msg.Type { into: .Terminal, change: move c } }
+        }
+    }
+    flag(mut v, "ffm", "Focus follows mouse: hovering a window focuses it", f.s.focus_follows_mouse, .FocusFollowsMouse)
+    flag(mut v, "mff", "Mouse follows focus: keyboard focus moves the pointer", f.s.mouse_follows_focus, .MouseFollowsFocus)
+    flag(mut v, "drag", "Drag a tiled window onto another to swap them", f.s.drag_to_swap, .DragToSwap)
+    flag(mut v, "bar", "Show the workspaces in the menu bar", f.s.status_bar, .StatusBar)
+}
+
+priv fn layout(f: Form, mut v: ui.View<Msg>) {
+    let names = tessera.core.layout_names()
+    let titles = [layout_title(n) for n in names]
+    let first = f.s.cycle[0].clone()
+    line(mut v, "default", "Default layout") { mut v =>
+        v.col("w", ui.Box { w: .Fixed { pt: 320.0 } }) { mut v =>
+            ui.kit.select(mut v, "select", first, titles, names.find_index { n => n == first }, f.layout_open, DARK, Msg.OpenLayout) { i => Msg.PickLayout { at: i } }
+        }
+    }
+    ui.kit.section_heading(mut v, "cycle", "Layouts that mod-space cycles through", DARK)
+    for i in 0..names.len() {
+        if names[i] == first { continue }
+        switch_line(mut v, names[i], titles[i], f.s.cycle.contains(names[i]), Msg.ToggleLayout { at: i })
+    }
+    ui.kit.section_heading(mut v, "sizes", "Sizes", DARK)
+    amount(mut v, f, "ratio", "Main window's share", .MainRatio, 0.3, 0.8, 0.01)
+    amount(mut v, f, "single", "A lone window's width", .SingleWidth, 0.4, 1.0, 0.01)
+    flag(mut v, "laptop", "Narrow a lone window on the laptop screen too", f.s.single_on_builtin, .SingleOnLaptop)
+    amount(mut v, f, "outer", "Gap at screen edges", .OuterGap, 0.0, 80.0, 1.0)
+    amount(mut v, f, "inner", "Gap between windows", .InnerGap, 0.0, 80.0, 1.0)
+}
+
+priv fn byte(x: f64) -> u8 { std.f64.round(x * 255.0).to_u8() }
+
+/// A colour as text, with a patch of it beside.
+priv fn color(mut v: ui.View<Msg>, key: str, label: str, field: ui.TextField, into: Entry) {
+    line(mut v, key, label) { mut v =>
+        if tessera.core.Color.parse(field.value) is .Some(c) {
+            let st = v.style(ui.Style { radius: 5.0, bg: .Some(ui.Color.srgb(byte(c.r), byte(c.g), byte(c.b), c.a.to_f32())) })
+            v.rect("patch", ui.Box { style: st, w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 } })
+        }
+        v.col("w", ui.Box { w: .Fixed { pt: 120.0 } }) { mut v =>
+            ui.kit.field(mut v, "field", label, field, DARK) { move c => Msg.Type { into, change: move c } }
+        }
+    }
+}
+
+priv fn borders(f: Form, mut v: ui.View<Msg>) {
+    let b = f.s.borders
+    flag(mut v, "on", "Draw borders around windows", b.enabled, .Borders)
+    if !b.enabled { return }
+    amount(mut v, f, "width", "Width", .BorderWidth, 1.0, 20.0, 1.0)
+    amount(mut v, f, "radius", "Corner radius", .BorderRadius, 0.0, 30.0, 1.0)
+    color(mut v, "active", "Focused window", f.active, .ActiveColor)
+    flag(mut v, "others", "Outline unfocused windows", b.inactive.is_some(), .OutlineUnfocused)
+    if b.inactive.is_some() { color(mut v, "inactive", "Unfocused windows", f.inactive, .InactiveColor) }
+    if f.s.gaps_inner < b.width * 2.0 {
+        note(mut v, "tip", "Tip: make the gap between windows at least ${std.f64.round(b.width * 2.0).to_i64()} pt so that borders don't overlap.")
+    }
+}
+
+priv fn keys(f: Form, mut v: ui.View<Msg>) {
+    note(mut v, "about", "Your key bindings. They add to the built-in ones, or replace them.")
+    note(mut v, "how", "\"mod\" is your modifier, ctrl-1..9 is a range with $$1 for the number, and \"none\" removes a built-in key.")
+    for i in 0..f.rows.len() {
+        v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.col("k", ui.Box { w: .Fixed { pt: 170.0 } }) { mut v =>
+                ui.kit.field(mut v, "keys", "Keys", f.rows[i].keys, DARK) { move c => Msg.TypeKeys { at: i, change: move c } }
+            }
+            v.col("c", ui.Box { w: .Fill }) { mut v =>
+                ui.kit.field(mut v, "command", "Command", f.rows[i].command, DARK) { move c => Msg.TypeCommand { at: i, change: move c } }
+            }
+            ui.kit.button(mut v, "remove", "Remove", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, DARK, Msg.RemoveKey { at: i })
+        }
+    }
+    v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+        ui.kit.button(mut v, "add", "Add a key", ui.kit.ButtonStyle {}, DARK, Msg.AddKey)
+        ui.kit.button(mut v, "apply", "Apply keys", ui.kit.ButtonStyle { kind: .Primary, disabled: !f.keys_changed }, DARK, Msg.ApplyKeys)
+    }
+    ui.kit.section_heading(mut v, "built-in", "Built-in keys", DARK)
+    let lines = tessera.core.default_keys()
+    for i in 0..lines.len() {
+        v.row_ix(1000 + i, ui.Box { gap: 12.0 }) { mut v =>
+            v.col("k", ui.Box { w: .Fixed { pt: 170.0 } }) { mut v => note(mut v, "keys", lines[i].keys) }
+            note(mut v, "command", lines[i].command)
+        }
+    }
+}
+
+pub fn draw(f: Form, mut v: ui.View<Msg>) {
+    let ground = v.style(ui.Style { bg: .Some(ui.Theme.dark().bg) })
+    v.col("window", ui.Box { style: ground, h: .Fill, gap: 10.0, pad: ui.Insets.xy(20.0, 16.0) }) { mut v =>
+        ui.kit.tabs(mut v, "tabs", ["General", "Layout", "Borders", "Keys"], f.tab, .Underline, DARK) { i => Msg.Tab { at: i } }
+        v.scroll("page${f.tab}", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+            match f.tab {
+                0 => general(f, mut v)
+                1 => layout(f, mut v)
+                2 => borders(f, mut v)
+                _ => keys(f, mut v)
+            }
+        }
+        v.row("foot", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            v.col("messages", ui.Box { w: .Fill }) { mut v =>
+                if f.problems.is_empty() { note(mut v, "ok", if f.unsaved { "Saving…" } else { "Saved. Changes apply immediately." }) }
+                for i in 0..f.problems.len() {
+                    let st = v.style(ui.Style.plain().with_font(ui.Font.sized(12.0, ui.FACE_REGULAR)).with_color(ui.Color.from_rgb(0xffb454, 1.0)))
+                    v.text("p$i", "⚠ ${f.problems[i]}", st)
+                }
+            }
+            ui.kit.button(mut v, "open", "Open Config File", ui.kit.ButtonStyle { size: .Sm }, DARK, Msg.OpenFile)
+        }
+    }
+}
+
+/// Changes the form. `.Save` and `.OpenFile` reach outside, so `main` does those.
+pub fn update(mut f: Form, move msg: Msg) {
+    match move msg {
+        .Tab { at } => {
+            f.tab = at
+            f.mod_open = false
+            f.layout_open = false
+        }
+        .OpenMod => f.mod_open = !f.mod_open
+        .OpenLayout => f.layout_open = !f.layout_open
+        .PickMod { at } => f.pick_mod(at)
+        .PickLayout { at } => f.pick_layout(at)
+        .ToggleLayout { at } => f.toggle_layout(at)
+        .Flip { flag } => f.flip(flag)
+        .Slide { what, to } => f.slide(what, to)
+        .Type { into, change } => f.typed(into, change)
+        .TypeKeys { at, change } => if at < f.rows.len() {
+            let _ = f.rows[at].keys.apply_change(change)
+            f.keys_changed = true
+        }
+        .TypeCommand { at, change } => if at < f.rows.len() {
+            let _ = f.rows[at].command.apply_change(change)
+            f.keys_changed = true
+        }
+        .AddKey => {
+            f.rows.push(KeyRow { keys: ui.TextField {}, command: ui.TextField {} })
+            f.keys_changed = true
+        }
+        .RemoveKey { at } => {
+            let _ = f.rows.try_remove(at)
+            f.keys_changed = true
+        }
+        .ApplyKeys => f.apply_keys()
+        .Save { .. } | .OpenFile => ()
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        let path = args.get_cloned(0) ?? "${std.os.env("HOME") ?? ""}/.config/tessera/tessera.toml"
+        let text = std.sys.Fs.read_text(path) ?? tessera.core.template()
+        ui.app.run("TesseraWM Settings", 640.0, 640.0, Form.new(path, text), draw) { mut f, move msg, mut cmds =>
+            let before = f.edits
+            match move msg {
+                .Save { edit } => if edit == f.edits { f.save() }
+                .OpenFile => {
+                    let open = std.sys.command("/usr/bin/open")
+                    std.sys.arg(mut open, "-t")
+                    std.sys.arg(mut open, f.path)
+                    let _: Option<std.sys.Output> = try std.sys.Process.run(open)
+                }
+                other => update(mut f, move other)
+            }
+            // Wait for a pause, so that dragging a slider saves once.
+            if f.edits != before { cmds.after(std.time.millis(250), .Save { edit: f.edits }) }
+        }
+    }
+}

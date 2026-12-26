@@ -3,24 +3,22 @@
 The full reference. The [README](../README.md) is the short version.
 
 A fast, keyboard-driven tiling window manager for macOS, inspired by
-[penrose](https://github.com/sminez/penrose). Like penrose, Tessera is a
-**library** at heart, but day to day you configure it with a small TOML file that reloads
-live, and drive it from a JSON CLI built for scripts and AI agents. It uses only Apple frameworks
-(Accessibility, Carbon hotkeys, AppKit), has no dependencies, and does not need SIP
-disabled.
+[penrose](https://github.com/sminez/penrose). You configure it with a small TOML file that reloads
+live, and drive it from a JSON CLI built for scripts and AI agents. It sits on Apple's own frameworks
+(Accessibility, Carbon hotkeys, AppKit) and does not need SIP disabled.
 
 ```
-Sources/
-  TesseraCore/   pure model: Stack, StackSet, Layouts, KeyChord, TOML, commands, settings (tested)
-  Tessera/       macOS backend: AX windows, observers, hotkeys, refresh engine, status bar, CLI, socket
-  TesseraApp/    main.swift -> the `tessera` binary (window manager + CLI)
-  TesseraBench/  micro-benchmarks for the refresh hot path
+core/      pure model: stacks, workspaces, layouts, key chords, commands, settings (tested)
+wm/        the `tessera` program: window manager, CLI, socket
+  mac.m    every macOS call; it queues events and does what it is told, and decides nothing
+settings/  the settings window, a program of its own
+bench/     micro-benchmarks for the refresh hot path
 ```
 
 ## Install
 
 ```sh
-make test        # unit tests: model, layouts, config parser, command language, socket protocol
+make test        # unit tests: model, layouts, config, commands, and the window manager on a pretend Mac
 make run         # build ~/Applications/TesseraWM.app and launch it
 make link        # put the `tessera` CLI on your PATH (~/.local/bin)
 make autostart   # optional: start at login (launchd), `make unautostart` to undo
@@ -38,7 +36,6 @@ with `make autostart-status`. If another tiling window manager is running (AeroS
 yabai, Amethyst, paneru, GlazeWM, OmniWM), Tessera waits, showing ⏸ in the menu bar, and takes
 over when that one quits, so the two never fight over windows.
 
-`make debug` runs it in the foreground with per-keypress and per-refresh timings.
 Quitting (menu bar → Quit, `mod-ctrl-shift-q`, `tessera quit`, or Ctrl-C) brings every
 hidden window back on screen.
 
@@ -151,16 +148,6 @@ the border width so neighbours do not overlap.
 Key bindings, the CLI and batches all share one command language; `tessera commands`
 lists it. Workspace changes need a restart; everything else applies live.
 
-Prefer writing config in code, penrose-style? `Sources/TesseraApp/main.swift` shows how to
-build a `Config` in Swift with custom closures, hooks and your own `Layout` types:
-
-```swift
-struct Columns: Layout {
-    var name: String { "|||" }
-    func layout(count: Int, focused: Int, in area: Rect) -> [Rect] { area.columns(count) }
-}
-```
-
 ## CLI and AI agents
 
 `tessera` talks to the running window manager over a private Unix socket. It was built to
@@ -193,20 +180,17 @@ How penrose concepts map:
 | penrose | Tessera |
 |---|---|
 | `Stack`, `StackSet` | `Stack`, `StackSet` (same zipper design, screens → workspaces → stacks) |
-| `Layout` trait + `Message` | `Layout` protocol + `LayoutMessage`; layouts are value types, one copy per workspace |
+| `Layout` trait + `Message` | `Layout`, a value; one copy per workspace |
 | `MainAndStack`, `Monocle`, `Grid`, `CenteredMain` | same names |
-| `LayoutTransformer` (`Gaps`, `ReflectHorizontal`, `ReserveTop`) | `LayoutTransformer` (`Gaps`, `ReflectHorizontal/Vertical`, `ReserveEdges`) |
-| `map!{ "M-j" => ... }` key bindings | `[keys]` in TOML, or Swift closures |
-| `ManageHook`, `RefreshHook`, `StartupHook` | `[[rules]]`, plus `manageHook`, `refreshHook`, `startupHook` in Swift |
+| `LayoutTransformer` (`Gaps`, `ReflectHorizontal`, `ReserveTop`) | gaps are part of each `Layout` |
+| `map!{ "M-j" => ... }` key bindings | `[keys]` in TOML |
+| `ManageHook`, `RefreshHook`, `StartupHook` | `[[rules]]` for `ManageHook`; no equivalent for the others |
 
 ## Performance
 
 `tessera stats` reports recent refresh timings per phase (p50/p95/max), measured on your own
-windows; `tessera stats --reset` starts over. On a MacBook with six windows, switching
-workspaces takes about 5ms: windows coming back from a hidden workspace keep their size, so
-they need a single position write, and focusing the new window runs in parallel with the
-other apps' moves. Resizing is bounded by how fast each app redraws (~15ms per window for
-Chrome or Electron apps).
+windows; `tessera stats --reset` starts over.
+Resizing is bounded by how fast each app redraws.
 
 The X11 model penrose uses doesn't carry over to macOS: every window operation is a
 synchronous IPC call into the owning app. Tessera is built around keeping those calls few
@@ -214,8 +198,8 @@ and never letting one block another:
 
 - **Event driven.** AXObserver and NSWorkspace notifications only. No polling, except a
   60 Hz check of the mouse button that runs only while you drag a tiled window.
-- **Coalesced.** Any burst of events in one run-loop turn produces a single refresh.
-  Hotkeys refresh right away rather than waiting for the next turn.
+- **Coalesced.** Any burst of events in one go produces a single refresh.
+  Hotkeys refresh right away rather than waiting for the rest.
 - **Diffed.** A window gets an AX write only when its target frame changed. Moves use
   position-only or size-only writes when that is enough. Raise and park are diffed too,
   so a no-op refresh makes zero AX calls.
@@ -226,9 +210,8 @@ and never letting one block another:
   removes the animated resizes in Chromium and Electron apps.
 - **Cheap hotkeys.** Carbon `RegisterEventHotKey` lets the window server match chords, so
   Tessera never sees ordinary typing and needs no Input Monitoring permission.
-- **A cheap model.** `make bench` on an M-series Mac: computing a full plan for 200
-  windows across 9 workspaces and 2 screens takes about 10 µs, and an empty refresh under
-  1 µs. That is noise next to a single AX call.
+- **A cheap model.** Working out where every window goes takes microseconds (`make bench`),
+  which is noise next to a single AX call.
 
 ## How workspaces work
 
@@ -244,6 +227,7 @@ rearrange Spaces based on most recent use".
 
 ## Known limitations
 
+- While Tessera's own menu is open, it waits for you to choose before doing anything else.
 - Native fullscreen windows are left alone, since they live on their own Space.
 - `focus-follows-mouse` focuses a window when the pointer is over it, but only if it is really the topmost thing there (not under a menu, popup or Alfred), and never mid-drag. Nor does it focus a window when that would bury a dialog, System Settings or another floating window lying over it: macOS cannot put those back on top, so they stay until you close them or click the window behind. `mouse-follows-focus` works the other way round: it moves the pointer to the window you focus with the keyboard.
 - Resizing a tiled window with the mouse keeps the new size and refits its neighbours, but

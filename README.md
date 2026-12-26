@@ -2,8 +2,9 @@
 
 # TesseraWM
 
-TesseraWM (Tessera for short) is a small, fast tiling window manager for macOS, written in Swift with nothing but Apple's own
-frameworks. No dependencies, and it doesn't need SIP turned off.
+TesseraWM (Tessera for short) is a small, fast tiling window manager for macOS, written in
+[Blood](https://github.com/anomalyco/blood) with a thin Objective-C layer over Apple's own frameworks.
+It doesn't need SIP turned off.
 
 It's a personal project, inspired by [penrose](https://github.com/sminez/penrose), the Rust
 window manager library: a pure, tested model of screens, workspaces and windows, with layouts
@@ -27,7 +28,12 @@ make autostart   # optional: start at login
 ```
 
 When it first starts, grant **Accessibility** permission (System Settings → Privacy & Security).
-It needs macOS 13 or later and the Xcode Command Line Tools.
+It needs macOS 13 or later, the Xcode Command Line Tools and the Blood compiler
+([how to install it](https://github.com/anomalyco/blood#readme)). Blood is young and still changing: this
+builds with **0.0.23**, and other versions may not work.
+
+TesseraWM was first written in Swift. That version is at the
+[`swift-final`](https://github.com/alextreichler/tesserawm/tree/swift-final) tag.
 
 ## Keys (defaults)
 

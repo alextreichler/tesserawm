@@ -1,0 +1,99 @@
+/// A non-empty ordered list with one focused element (penrose's `Stack`).
+namespace tessera.core
+
+@derive(Copy, Eq, Show)
+pub enum Direction { Up, Down }
+
+/// Windows are `u32`s: macOS's `CGWindowID`. `focus` always indexes `items`, which is never empty.
+@derive(Eq, Show)
+pub struct Stack { priv items: Vec<u32>, priv focus: u64 }
+
+pub fn Stack.of(w: u32) -> Stack { Stack { items: [w], focus: 0 } }
+
+/// Focuses `focus`, clamped. `.None` for an empty list.
+pub fn Stack.from_items(move items: Vec<u32>, focus: u64) -> Option<Stack> {
+    if items.is_empty() { return .None }
+    let last = items.len() - 1
+    .Some(Stack { items: move items, focus: std.num.min(focus, last) })
+}
+
+pub fn Stack.items(s: Stack) -> [u32] { s.items.view_of() }
+pub fn Stack.len(s: Stack) -> u64 { s.items.len() }
+pub fn Stack.focused(s: Stack) -> u32 { s.items[s.focus] }
+pub fn Stack.focus_index(s: Stack) -> u64 { s.focus }
+pub fn Stack.head(s: Stack) -> u32 { s.items[0] }
+pub fn Stack.contains(s: Stack, w: u32) -> bool { s.items.contains(w) }
+
+pub fn index_in(items: Vec<u32>, w: u32) -> Option<u64> { items.find_index { x => x == w } }
+
+/// Puts `w` at the focus, pushing the focused window down one.
+pub fn Stack.insert(mut s: Stack, w: u32) {
+    s.items.insert(s.focus, w) ?? ()
+}
+
+/// Removes `w`. Focus moves to the next one down, else up. Returns false once nothing is left.
+pub fn Stack.remove(mut s: Stack, w: u32) -> bool {
+    let .Some(i) = index_in(s.items, w) else { return true }
+    if s.items.len() == 1 { return false }
+    let _ = s.items.remove(i) ?? 0
+    if i < s.focus || s.focus == s.items.len() { s.focus -= 1 }
+    true
+}
+
+pub fn Stack.focus_on(mut s: Stack, w: u32) -> bool {
+    let .Some(i) = index_in(s.items, w) else { return false }
+    s.focus = i
+    true
+}
+
+/// The index one step away, wrapping.
+priv fn step(i: u64, n: u64, d: Direction) -> u64 {
+    match d {
+        .Down => (i + 1) % n
+        .Up => (i + n - 1) % n
+    }
+}
+
+pub fn Stack.move_focus(mut s: Stack, d: Direction) { s.focus = step(s.focus, s.items.len(), d) }
+
+/// Moves the focused element one place; past an end it wraps around, shifting the rest.
+pub fn Stack.swap(mut s: Stack, d: Direction) {
+    let to = step(s.focus, s.items.len(), d)
+    let w = s.items.remove(s.focus) ?? 0
+    s.items.insert(to, w) ?? ()
+    s.focus = to
+}
+
+/// Rotates every element one place, keeping focus on the same one.
+pub fn Stack.rotate(mut s: Stack, d: Direction) {
+    let n = s.items.len()
+    let from = match d { .Down => n - 1, .Up => 0 }
+    let w = s.items.remove(from) ?? 0
+    s.items.insert(match d { .Down => 0, .Up => n - 1 }, w) ?? ()
+    s.focus = step(s.focus, n, d)
+}
+
+/// Swaps the focused element into the main place. If it is there already, swaps it with the
+/// one below, xmonad-style.
+pub fn Stack.promote(mut s: Stack) {
+    if s.items.len() < 2 { return }
+    s.items.swap(0, if s.focus == 0 { 1 } else { s.focus })
+    s.focus = 0
+}
+
+/// Replaces `a` by `b` and `b` by `a`, leaving the focus on the same place.
+pub fn Stack.exchange(mut s: Stack, a: u32, b: u32) {
+    for w in mut s.items {
+        if w == a { w = b } else if w == b { w = a }
+    }
+}
+
+/// Puts `first` first, in order; the rest keep their relative order.
+pub fn Stack.reorder(mut s: Stack, first: Vec<u32>) {
+    let focused = s.focused()
+    let next: Vec<u32> = []
+    for w in first { if s.items.contains(w) && !next.contains(w) { next.push(w) } }
+    for w in s.items { if !next.contains(w) { next.push(w) } }
+    s.items = move next
+    let _ = s.focus_on(focused)
+}

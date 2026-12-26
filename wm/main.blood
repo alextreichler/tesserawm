@@ -1,0 +1,251 @@
+/// The `tessera` command: runs the window manager, or talks to the one that's running.
+///
+/// Exit status: 0 done, 1 the command failed, 2 wrong usage or a broken config, 3 not running.
+namespace tessera
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Raw, Mac.Live } { command_line(std.os.args()) }
+}
+
+pub bundle Terminal = { Outside, std.sys.Env, std.sys.Unix, std.sys.Net }
+
+pub fn command_line(raw: Vec<str>) -> u8 needs { Terminal } {
+    let args: Vec<str> = []
+    let path = config_path()
+    let compact = false
+    let i: u64 = 0
+    while i < raw.len() {
+        let a = raw[i].clone()
+        i += 1
+        if a == "--compact" { compact = true } else if a == "--config" {
+            let .Some(p) = raw.get_cloned(i) else { return wrong("--config needs a path") }
+            path = p
+            i += 1
+        } else { args.push(a) }
+    }
+    if args.is_empty() {
+        // Opened from the Finder or by launchd: be the window manager.
+        if Mac.parent() == 1 { return run(path) }
+        return say(help())
+    }
+    match args[0] {
+        "start" => run(path)
+        "help" | "--help" | "-h" => say(help())
+        "version" | "--version" => say(VERSION)
+        "ai" => say(agent_guide())
+        "commands" => {
+            if !args.contains("--json") { return say(command_table()) }
+            show(list([object([("name", text(c.name)), ("usage", text(c.usage)), ("summary", text(c.summary)), ("accepts_window", yes_no(c.takes_window))]) for c in tessera.core.command_specs()]), compact)
+        }
+        "config" => config_command(args.slice(1, args.len()), path, compact)
+        "subscribe" => ask(args, .None, compact, true)
+        "batch" => {
+            let input = try { std.sys.Stdio.read_all_bytes(MOST)?.to_str()? } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => return wrong("can't read the commands from standard input")
+            }
+            ask(args, .Some(input), compact, false)
+        }
+        _ => ask(args, .None, compact, false)
+    }
+}
+
+priv fn say(s: str) -> u8 needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out("$s\n")).is_err() { 1 } else { 0 }
+}
+
+priv fn wrong(s: str) -> u8 needs { std.sys.Stdio } {
+    log(s)
+    2
+}
+
+priv fn show(v: std.json.Value, compact: bool) -> u8 needs { std.sys.Stdio } {
+    let line = v.encode()
+    say(if compact { line } else { std.json.format_pretty(line) ?? line })
+}
+
+// The window manager
+
+/// Other tiling window managers. Two of them fight over every window, so we wait for one that
+/// is running to quit. A second Tessera is caught by its socket instead.
+priv fn rival() -> Option<str> needs { Mac } {
+    for r in [("bobko.aerospace", "AeroSpace"), ("com.amethyst.Amethyst", "Amethyst"),
+        ("dev.glazewm", "GlazeWM"), ("com.github.karinushka.paneru", "paneru"), ("com.barut.OmniWM", "OmniWM")] {
+        if Mac.bundle_running(r.0) { return .Some(r.1.clone()) }
+    }
+    for name in ["yabai", "paneru"] { if Mac.process_running(name) { return .Some(name.clone()) } }
+    .None
+}
+
+/// Waits until we may manage windows. False if we were told to quit first.
+priv fn wait_until_ready(status_bar: bool) -> bool needs { Outside } {
+    let told: Option<str> = .None
+    let asked = false
+    while true {
+        let why = if rival() is .Some(r) { "$r is running; Tessera starts when it quits" }
+            else if Mac.trusted(!asked) { return true }
+            else {
+                asked = true
+                "waiting for Accessibility permission: System Settings → Privacy & Security → Accessibility"
+            }
+        if told != .Some(why.clone()) {
+            log(why)
+            if status_bar { Mac.status("=⏸ tessera", why) }
+            told = .Some(why)
+        }
+        Mac.timer(2000, 0)
+        while true {
+            match Mac.next(true) {
+                .Some(.Quit) => return false
+                .Some(.Timer { .. }) => break
+                _ => ()
+            }
+        }
+    }
+    false
+}
+
+priv fn run(path: str) -> u8 needs { Terminal } {
+    let config = try { Config.load(path)? } catch {
+        tessera.core.Invalid { message } => {
+            log("config error in $path: $message")
+            log("starting with defaults")
+            let c = Config.defaults()
+            c.warnings.push("config error: $message")
+            c
+        }
+    }
+    Mac.start()
+    let only = std.os.env("TESSERA_ONLY") ?? ""
+    if only.is_empty() {
+        if !wait_until_ready(config.settings.status_bar) { return 0 }
+    } else if !Mac.trusted(true) {
+        log("Tessera needs Accessibility permission: System Settings → Privacy & Security → Accessibility")
+        return 1
+    }
+    let socket = socket_path()
+    let listener: i32 = match listen(socket) {
+        .On { fd } => fd
+        .AlreadyRunning => {
+            log("another Tessera is already listening on $socket; exiting")
+            return 1
+        }
+        .Failed { why } => {
+            log("the command line won't work: $why")
+            -1
+        }
+    }
+    let wm = Wm.new(move config, path)
+    wm.only = only
+    if listener >= 0 { Mac.watch_fd(listener) }
+    wm.start()
+    while !wm.quitting {
+        // Sleep only when the screen is up to date.
+        match Mac.next(!wm.dirty) {
+            .Some(.Readable { fd }) => if fd == listener { accept(mut wm, fd) } else { wm.receive(fd) }
+            .Some(e) => wm.handle(e)
+            .None => if wm.dirty { wm.refresh() }
+        }
+    }
+    wm.stop()
+    if listener >= 0 { let _ = try std.sys.Fs.remove(socket) }
+    0
+}
+
+// Talking to it
+
+/// Sends a request and prints the reply; with `stream`, prints lines until the other side stops.
+priv fn ask(args: Vec<str>, input: Option<str>, compact: bool, stream: bool) -> u8 needs { Terminal } {
+    let fields: Vec<(str, std.json.Value)> = [("args", texts(args))]
+    if input is .Some(t) { fields.push(("input", text(t))) }
+    let conn: Option<i32> = try { .Some(std.os.into_raw(move std.sys.Unix.connect(socket_path())?)) } catch { std.sys.IoError { .. } => .None }
+    let .Some(raw) = conn else {
+        log("Tessera is not running. Start it with `open ~/Applications/TesseraWM.app` (or `tessera start`).")
+        return 3
+    }
+    if !Mac.send(raw, "${object(fields).encode()}\n") {
+        log("lost connection to Tessera")
+        return 1
+    }
+    let fd = std.os.from_raw(raw)
+    defer std.sys.Net.close_quiet(move fd)
+    let got = std.bytes.Bytes.new()
+    while true {
+        let n = std.sys.Net.recv(fd, mut got) ?? 0
+        if stream {
+            // Whole lines only, and at once: something may be waiting for them.
+            if got.view_of().rfind_byte('\n') is .Some(at) {
+                if (try std.sys.Stdio.write_out(got.view_of()[0..at + 1])).is_err() { return 0 }
+                got = std.bytes.Bytes.from_vec(got.view_of()[at + 1..got.len()].to_vec())
+            }
+        }
+        if n == 0 { break }
+    }
+    if stream { return 0 }
+    let reply = try { std.json.Value.parse_bytes(got.view_of())? } catch { std.json.Bad { .. } => .Null }
+    if is_set(reply, "ok") {
+        if reply.get_view("result") is .Some(r) { if !r.is_null() { return show(r, compact) } }
+        return 0
+    }
+    log(if reply.is_null() { "lost connection to Tessera" } else { field(reply, "error") })
+    1
+}
+
+// The config file
+
+priv fn config_command(args: Vec<str>, path: str, compact: bool) -> u8 needs { Terminal } {
+    match args.get_cloned(0) ?? "check" {
+        "path" => say(path)
+        "default" => say(tessera.core.template())
+        "check" => check_config(args.get_cloned(1) ?? path, compact)
+        "init" => {
+            if (std.sys.Fs.exists(path) ?? false) && !args.contains("--force") {
+                log("$path already exists (use --force to overwrite)")
+                return 1
+            }
+            try {
+                let folder = path[0..path.rfind("/") ?? 0].clone()
+                make_folders(folder)?
+                std.sys.Fs.write_atomic(path, tessera.core.template())?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    log("could not write $path: $kind")
+                    return 1
+                }
+            }
+            say(path)
+        }
+        _ => wrong("config path|check [file]|init [--force]|default")
+    }
+}
+
+/// Makes a folder and the ones it's in, where they're missing.
+priv fn make_folders(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() || std.sys.Fs.exists(path)? { return }
+    make_folders(path[0..path.rfind("/") ?? 0].clone())?
+    std.sys.Fs.create_dir(path)?
+}
+
+priv fn check_config(path: str, compact: bool) -> u8 needs { Terminal } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return show(object([("path", text(path)), ("exists", yes_no(false)), ("valid", yes_no(true)), ("warnings", list([])),
+            ("note", text("no config file; defaults are in use. Create one with `tessera config init`."))]), compact)
+    }
+    let c = try { Config.load(path)? } catch {
+        tessera.core.Invalid { message } => {
+            let _ = show(object([("path", text(path)), ("exists", yes_no(true)), ("valid", yes_no(false)), ("error", text(message))]), compact)
+            return 2
+        }
+    }
+    let s = c.settings
+    let borders = if s.borders.enabled {
+        object([("width", std.json.Value.from_f64(s.borders.width)), ("active", color_json(s.borders.active)), ("inactive", color_json(s.borders.inactive))])
+    } else { yes_no(false) }
+    let _ = show(object([
+        ("path", text(path)), ("exists", yes_no(true)), ("valid", yes_no(true)), ("warnings", texts(c.warnings)),
+        ("keys", number(s.keys.len())), ("rules", number(s.rules.len())), ("workspaces", texts(s.workspaces)), ("layouts", texts(s.cycle)),
+        ("scratchpads", texts([p.spec.name.clone() for p in c.pads])), ("borders", borders),
+    ]), compact)
+    if c.warnings.is_empty() { 0 } else { 1 }
+}
+
+priv fn color_json(c: Option<tessera.core.Color>) -> std.json.Value { if c is .Some(x) { text(x.to_text()) } else { text("none") } }

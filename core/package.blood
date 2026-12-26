@@ -1,0 +1,11 @@
+/// `tessera.core`: the pure model of the window manager. `caps: []` means the compiler
+/// refuses any file, clock, process or network access in here.
+Package {
+    name: "tessera.core"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+    ]
+}

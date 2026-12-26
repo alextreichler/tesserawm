@@ -1,0 +1,48 @@
+/// How long recent refreshes took, phase by phase, for `tessera stats`.
+namespace tessera
+
+priv const KEEP: u64 = 256
+
+/// Microseconds per phase, then in total.
+priv struct Sample { us: Vec<f64>, writes: u64 }
+
+pub struct Stats { priv samples: Vec<Sample>, priv next: u64, priv refreshes: u64, priv idle: u64 }
+
+pub fn Stats.new() -> Stats { Stats { samples: [], next: 0, refreshes: 0, idle: 0 } }
+
+/// `clock` has the time before the first phase and after each one.
+pub fn Stats.record(mut s: Stats, clock: Vec<u64>, writes: u64) requires clock.len() == 7 {
+    s.refreshes += 1
+    let us = [(clock[i + 1] - clock[i]).to_f64() / 1000.0 for i in 0..6]
+    us.push((clock[6] - clock[0]).to_f64() / 1000.0)
+    if writes == 0 && us[2] + us[3] < 50.0 {
+        s.idle += 1
+        return
+    }
+    let one = Sample { us, writes }
+    if s.samples.len() < KEEP { s.samples.push(move one) } else { s.samples[s.next] = move one }
+    s.next = (s.next + 1) % KEEP
+}
+
+/// In milliseconds, to the microsecond.
+priv fn at_rank(sorted: Vec<f64>, share: f64) -> std.json.Value {
+    if sorted.is_empty() { return std.json.Value.from_u64(0) }
+    let i = ((sorted.len() - 1).to_f64() * share).to_u64()
+    std.json.Value.from_f64(std.f64.round(sorted[i]) / 1000.0)
+}
+
+pub fn Stats.json(s: Stats) -> std.json.Value {
+    let names = ["plan", "apply+focus", "raise", "pointer", "borders", "rest", "total"]
+    let phases: Vec<(str, std.json.Value)> = []
+    for i in 0..names.len() {
+        let xs = [x.us[i] for x in s.samples]
+        xs.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        phases.push((names[i].clone(), object([("p50_ms", at_rank(xs, 0.5)), ("p95_ms", at_rank(xs, 0.95)), ("max_ms", at_rank(xs, 1.0))])))
+    }
+    let written: u64 = 0
+    for x in s.samples { written += x.writes }
+    object([
+        ("refreshes", number(s.refreshes)), ("idle", number(s.idle)), ("measured", number(s.samples.len())),
+        ("windows_written", number(written)), ("phases", object(phases)),
+    ])
+}

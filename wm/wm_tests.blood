@@ -1,0 +1,412 @@
+/// The window manager against a pretend Mac (pretend_tests.blood).
+namespace tessera
+
+bundle Lab = { Outside, Pretend }
+
+fn change(f: (mut World) -> ()) needs { Pretend } {
+    let w = Pretend.world()
+    f(mut w)
+    Pretend.set(move w)
+}
+
+/// Handles everything that is pending, as the main loop does.
+fn settle(mut wm: Wm) needs { Lab } {
+    while true {
+        match Mac.next(false) {
+            .Some(e) => wm.handle(e)
+            .None => { if !wm.dirty { return }; wm.refresh() }
+        }
+    }
+}
+
+/// Lets time pass, setting off the timers that are due.
+fn wait_ms(mut wm: Wm, ms: u64) needs { Lab } {
+    let end = Pretend.world().now + ms * 1_000_000
+    while true {
+        let w = Pretend.world()
+        let at = w.timers.find_index { t => t.0 <= end }
+        let .Some(i) = at else { break }
+        let (when, token) = w.timers[i]
+        let _ = w.timers.remove(i) ?? (0, 0)
+        w.now = std.num.max(w.now, when)
+        Pretend.set(move w)
+        wm.handle(.Timer { token })
+        settle(mut wm)
+    }
+    change { mut w => w.now = std.num.max(w.now, end) }
+}
+
+fn send(mut wm: Wm, e: Event) needs { Lab } {
+    wm.handle(e)
+    settle(mut wm)
+}
+
+fn command(mut wm: Wm, s: str) needs { Lab } fails { tessera.core.Invalid } {
+    wm.perform(tessera.core.Invocation.parse(s)?)?
+    settle(mut wm)
+}
+
+fn frame_of(id: u32) -> tessera.core.Rect needs { Mac } { Mac.frame(id) ?? tessera.core.Rect.new(0.0, 0.0, 0.0, 0.0) }
+fn is_parked(id: u32) -> bool needs { Mac } { frame_of(id).x == 1599.0 && frame_of(id).y == 999.0 }
+fn forget_ops() needs { Pretend } { change { mut w => w.ops = [] } }
+
+/// Three windows of two apps: 1 and 2 belong to Term (10), 3 to Web (20).
+fn furnish() needs { Pretend } {
+    change { mut w =>
+        w.app(10, "Term")
+        w.app(20, "Web")
+        w.open(10, 1, "shell")
+        w.open(10, 2, "logs")
+        w.open(20, 3, "news")
+        w.frontmost = 20
+        w.focused.insert(20, 3)
+    }
+}
+
+fn begin(config: str) -> Wm needs { Lab } fails { tessera.core.Invalid, std.sys.IoError } {
+    std.sys.Fs.write_atomic("/tessera.toml", config)?
+    let wm = Wm.new(Config.load("/tessera.toml")?, "/tessera.toml")
+    wm.start()
+    settle(mut wm)
+    wm
+}
+
+test "it tiles the windows that are open, and a refresh with nothing to do writes nothing" {
+    provide { Mac.Pretend, std.sys.MemFs, std.sys.Stdio.Null } {
+        furnish()
+        let wm = begin("")?
+        assert wm.state.window_count() == 3
+        assert wm.focused == .Some(3)
+        let a = frame_of(1)
+        let b = frame_of(2)
+        let c = frame_of(3)
+        assert a.w > 100.0 && b.w > 100.0 && c.w > 100.0
+        assert a.x >= 8.0 && c.max_x() <= 1592.0
+        assert Pretend.world().hotkeys == wm.config.settings.keys.len()
+        assert Pretend.world().status == "21"
+        forget_ops()
+        wm.dirty = true
+        settle(mut wm)
+        assert Pretend.world().ops.is_empty()
+    }
+}
+
+test "switching workspaces parks windows with one move each and brings them back with one" {
+    provide { Mac.Pretend, std.sys.MemFs, std.sys.Stdio.Null } {
+        furnish()
+        let wm = begin("")?
+        let before = [frame_of(1), frame_of(2), frame_of(3)]
+        forget_ops()
+        command(mut wm, "workspace 2")?
+        assert is_parked(1) && is_parked(2) && is_parked(3)
+        assert Pretend.world().ops.len() == 3
+        assert !Pretend.world().ops.any { o => o.does & (DO_SIZE | DO_SIZE_FIRST) != 0 }
+        forget_ops()
+        command(mut wm, "workspace 1")?
+        assert [frame_of(1), frame_of(2), frame_of(3)] == before
+        assert !Pretend.world().ops.any { o => o.does & (DO_SIZE | DO_SIZE_FIRST) != 0 }
+        assert Pretend.world().frontmost == 20
+    }
+}
+
+test "each app's operations stay together, with focus last" {
+    provide { Mac.Pretend, std.sys.MemFs, std.sys.Stdio.Null } {
+        furnish()
+        let wm = begin("")?
+        command(mut wm, "workspace 2")?
+        forget_ops()
+        command(mut wm, "focus 2")?
+        let ops = Pretend.world().ops
+        assert [o.pid for o in ops] == [10, 10, 10, 20]
+        assert ops[2].id == 2 && ops[2].does == DO_FOCUS | DO_FRONT
+    }
+}
+
+test "dialogs float, and overlays and full screen windows are left alone" {
+    provide { Mac.Pretend, std.sys.MemFs, std.sys.Stdio.Null } {
+        furnish()
+        change { mut w =>
+            w.open(20, 4, "save?")
+            w.edit(4) { mut x => x.subrole = "AXDialog" }
+            w.open(20, 5, "selection")
+            w.edit(5) { mut x => x.frame = tessera.core.Rect.new(0.0, 0.0, 1600.0, 1000.0) }
+            w.open(20, 6, "film")
+            w.edit(6) { mut x => x.full_screen = true }
+            w.open(20, 7, "palette")
+            w.edit(7) { mut x => x.subrole = "AXFloatingWindow" }
+        }
+        let dialog = frame_of(4)
+        let wm = begin("")?
+        assert wm.state.is_floating(4) && frame_of(4) == dialog
+        assert !wm.windows.contains(5) && !wm.windows.contains(6) && !wm.windows.contains(7)
+    }
+}
+
+test "a floating window goes back to where it was" {
+    provide { Mac.Pretend, std.sys.MemFs, std.sys.Stdio.Null } {
+        furnish()
+        let wm = begin("[[rules]]\napp = \"Web\"\nfloat = true\n")?
+        let at = tessera.core.Rect.new(300.0, 222.0, 500.0, 400.0)
+        change { mut w => w.edit(3) { mut x => x.frame = tessera.core.Rect.new(300.0, 222.0, 500.0, 400.0) } }
+        command(mut wm, "workspace 2")?
+        assert is_parked(3)
+        command(mut wm, "workspace 1")?
+        assert frame_of(3) == at
+    }
+}
+
+test "a window that says late what it is, and an app that isn't ready, are tried again" {
+    provide { Mac.Pretend, std.sys.MemFs, std.sys.Stdio.Null } {
+        furnish()
+        let wm = begin("")?
+        change { mut w =>
+            w.open(20, 4, "late")
+            w.edit(4) { mut x => x.subrole = "" }
+            w.app(30, "Slow")
+            w.open(30, 5, "slow")
+            let _ = w.apps.modify(30) { mut a => a.not_ready = 2 }
+        }
+        send(mut wm, .WindowOpened { id: 4, pid: 20 })
+        send(mut wm, .AppOpened { pid: 30 })
+        assert !wm.windows.contains(4) && !wm.windows.contains(5)
+        change { mut w => w.edit(4) { mut x => x.subrole = "AXStandardWindow" } }
+        wait_ms(mut wm, 400)
+        assert wm.state.contains(4) && wm.state.contains(5)
+    }
+}
+
+test "after a window closes, focus stays on this workspace" {
+    provide { Mac.Pretend, std.sys.MemFs, std.sys.Stdio.Null } {
+        furnish()
+        let wm = begin("")?
+        command(mut wm, "move-to-workspace 2 --window 1")?
+        command(mut wm, "close --window 3")?
+        assert !wm.windows.contains(3)
+        // macOS brings the other app forward, with a window on a hidden workspace.
+        send(mut wm, .WindowFocused { id: 1 })
+        assert wm.state.current().tag == "1" && wm.focused == .Some(2)
+        // Later, the same event is the user's doing.
+        wait_ms(mut wm, 600)
+        send(mut wm, .WindowFocused { id: 1 })
+        assert wm.state.current().tag == "2" && !is_parked(1)
+    }
+}
+
+test "minimized windows and hidden apps leave and come back to their workspace" {
+    provide { Mac.Pretend, std.sys.MemFs, std.sys.Stdio.Null } {
+        furnish()
+        let wm = begin("")?
+        let wide = frame_of(1).w
+        send(mut wm, .WindowMinimized { id: 3 })
+        assert !wm.state.contains(3) && wm.dormant.get_cloned(3) == .Some("1")
+        send(mut wm, .WindowRestored { id: 3 })
+        assert wm.state.focused() == .Some(3)
+        send(mut wm, .AppHidden { pid: 10 })
+        assert wm.state.window_count() == 1
+        send(mut wm, .AppShown { pid: 10 })
+        assert wm.state.window_count() == 3 && wide > 0.0
+        send(mut wm, .AppGone { pid: 10 })
+        assert wm.state.window_count() == 1 && wm.windows.len() == 1
+    }
+}
+
+test "dragging a tile onto another swaps them; dragging an edge keeps the size" {
+    provide { Mac.Pretend, std.sys.MemFs, std.sys.Stdio.Null } {
+        furnish()
+        let wm = begin("")?
+        let one = frame_of(1)
+        let three = frame_of(3)
+        change { mut w =>
+            w.pointer = Pointer { x: 100.0, y: 200.0, buttons: 1 }
+            w.edit(1) { mut x => x.frame.x = 700.0 }
+        }
+        send(mut wm, .WindowMoved { id: 1 })
+        assert wm.drag.is_some()
+        wait_ms(mut wm, 40)
+        assert wm.drag.is_some()  // still held
+        let x = three.mid_x()
+        let y = three.mid_y()
+        let w = Pretend.world()
+        w.pointer = Pointer { x, y, buttons: 0 }
+        Pretend.set(move w)
+        wait_ms(mut wm, 40)
+        assert wm.drag.is_none() && frame_of(1) == three && frame_of(3) == one
+
+        let main = wm.state.current().windows()[0]
+        let wide = frame_of(main).w
+        let w = Pretend.world()
+        w.pointer.buttons = 1
+        w.windows.modify(main) { mut f => f.frame.w += 200.0 }
+        Pretend.set(move w)
+        send(mut wm, .WindowResized { id: main })
+        change { mut w => w.pointer.buttons = 0 }
+        wait_ms(mut wm, 40)
+        assert std.f64.abs(frame_of(main).w - wide - 200.0) < 20.0  // the layout's ratio leaves the gaps out
+    }
+}
+
+test "a scratchpad launches, is claimed, hides, and survives a move to another workspace" {
+    provide { Mac.Pretend, std.sys.MemFs, std.sys.Stdio.Null } {
+        furnish()
+        let wm = begin("[scratchpads.term]\ncommand = \"open -na Pad\"\napp = \"Pad\"\n")?
+        command(mut wm, "scratchpad term")?
+        assert Pretend.world().spawned == ["/bin/sh -c open -na Pad"]
+        change { mut w =>
+            w.app(40, "Pad")
+            w.open(40, 9, "pad")
+        }
+        send(mut wm, .AppOpened { pid: 40 })
+        assert wm.state.pad_of(9) == .Some("term") && wm.state.is_floating(9)
+        assert frame_of(9).w == 960.0
+        command(mut wm, "scratchpad term")?
+        assert is_parked(9) && wm.state.stashed.contains(9)
+        command(mut wm, "scratchpad term")?
+        command(mut wm, "move-to-workspace 3 --window 9")?
+        assert wm.state.pad_of(9) == .Some("term")
+    }
+}
+
+test "borders are drawn once, follow what the app really did, and go away" {
+    provide { Mac.Pretend, std.sys.MemFs, std.sys.Stdio.Null } {
+        furnish()
+        change { mut w => w.edit(1) { mut x => x.grid = 20.0 } }
+        let wm = begin("[borders]\nwidth = 2\n")?
+        let w = Pretend.world()
+        assert w.borders.len() == 3
+        assert w.borders.get(1)?.w == frame_of(1).w + 4.0
+        let calls = w.border_calls
+        wm.dirty = true
+        settle(mut wm)
+        assert Pretend.world().border_calls == calls
+        // The app settles on another size a moment after our write.
+        change { mut w => w.edit(1) { mut x => x.frame.h -= 40.0 } }
+        send(mut wm, .WindowResized { id: 1 })
+        wait_ms(mut wm, 200)
+        assert Pretend.world().borders.get(1)?.h == frame_of(1).h + 4.0
+        command(mut wm, "workspace 5")?
+        assert Pretend.world().borders.is_empty()
+    }
+}
+
+test "hovering focuses the window under the pointer, but doesn't bury a dialog" {
+    provide { Mac.Pretend, std.sys.MemFs, std.sys.Stdio.Null } {
+        furnish()
+        let wm = begin("focus-follows-mouse = true\n")?
+        let f = frame_of(1)
+        let seen = [Listed { id: 1, pid: 10, layer: 0, spare: 0, alpha: 1.0, box: Box.of(f) }]
+        let dialog = Listed { id: 77, pid: 50, layer: 0, spare: 0, alpha: 1.0, box: Box { x: f.x + 10.0, y: f.y + 10.0, w: 200.0, h: 100.0 } }
+        let w = Pretend.world()
+        w.pointer = Pointer { x: f.mid_x(), y: f.mid_y(), buttons: 0 }
+        w.listed = [dialog, seen[0]]
+        Pretend.set(move w)
+        send(mut wm, .PointerMoved)
+        assert wm.focused == .Some(3)
+        let w = Pretend.world()
+        w.listed = [seen[0]]
+        Pretend.set(move w)
+        send(mut wm, .PointerMoved)  // too soon after the last look, so it's put off
+        assert wm.focused == .Some(3)
+        wait_ms(mut wm, 150)
+        assert wm.focused == .Some(1)
+    }
+}
+
+test "the pointer follows focus when asked" {
+    provide { Mac.Pretend, std.sys.MemFs, std.sys.Stdio.Null } {
+        furnish()
+        let wm = begin("mouse-follows-focus = true\n")?
+        change { mut w => w.warps = 0 }
+        command(mut wm, "focus 1")?
+        let p = Mac.pointer()
+        assert frame_of(1).contains(p.x, p.y) && Pretend.world().warps == 1
+    }
+}
+
+test "a saved config applies by itself, and a broken one changes nothing" {
+    provide { Mac.Pretend, std.sys.MemFs, std.sys.Stdio.Null } {
+        furnish()
+        let wm = begin("")?
+        let main = wm.state.current().windows()[0]
+        let before = frame_of(main)
+        std.sys.Fs.write_atomic("/tessera.toml", "[gaps]\nouter = 50\n")?
+        send(mut wm, .FileChanged)
+        assert frame_of(main) == before
+        wait_ms(mut wm, 200)
+        assert frame_of(main).x == 50.0
+        std.sys.Fs.write_atomic("/tessera.toml", "[gaps\n")?
+        send(mut wm, .FileChanged)
+        wait_ms(mut wm, 200)
+        assert frame_of(main).x == 50.0 && Pretend.world().status.starts_with("!")
+        std.sys.Fs.write_atomic("/tessera.toml", "workspaces = [\"a\", \"b\"]\n")?
+        send(mut wm, .FileChanged)
+        wait_ms(mut wm, 200)
+        assert wm.state.workspaces.len() == 9 && wm.config.warnings.len() == 1
+    }
+}
+
+test "a taken key is a warning, and keys act at once" {
+    provide { Mac.Pretend, std.sys.MemFs, std.sys.Stdio.Null } {
+        furnish()
+        change { mut w => w.taken = [38] }  // j
+        let wm = begin("")?
+        assert wm.config.warnings.len() == 1 && wm.config.warnings[0].contains("A-j")
+        let at = wm.config.settings.keys.find_index { b => b.command.command == tessera.core.Command.Workspace { tag: "2" } } ?? 0
+        wm.handle(.Key { at })
+        assert is_parked(1) && !wm.dirty
+    }
+}
+
+test "displays can come and go" {
+    provide { Mac.Pretend, std.sys.MemFs, std.sys.Stdio.Null } {
+        furnish()
+        let wm = begin("")?
+        change { mut w =>
+            let b = Box { x: 1600.0, y: 0.0, w: 1000.0, h: 1000.0 }
+            w.monitors.push(Monitor { usable: b, full: b, builtin: 0 })
+        }
+        send(mut wm, .ScreensChanged)
+        assert wm.state.screens.len() == 2
+        command(mut wm, "move-to-screen next --window 3")?
+        assert frame_of(3).x > 1600.0
+        change { mut w => w.monitors.truncate(1) }
+        send(mut wm, .ScreensChanged)
+        assert wm.state.screens.len() == 1 && wm.state.window_count() == 3
+    }
+}
+
+test "the menu lists workspaces and layouts, and does what you pick" {
+    provide { Mac.Pretend, std.sys.MemFs, std.sys.Stdio.Null } {
+        furnish()
+        let wm = begin("")?
+        command(mut wm, "move-to-workspace 2 --window 3")?
+        change { mut w => w.choice = .Some(1) }
+        send(mut wm, .MenuClicked)
+        assert Pretend.world().menu.starts_with("* 1   Term\n  2   Web\n--\n")
+        assert wm.state.current().tag == "2"
+    }
+}
+
+test "stopping brings every window back on screen" {
+    provide { Mac.Pretend, std.sys.MemFs, std.sys.Stdio.Null } {
+        furnish()
+        let wm = begin("")?
+        command(mut wm, "workspace 2")?
+        send(mut wm, .Quit)
+        assert wm.quitting
+        wm.stop()
+        for id in [1u32, 2, 3] { assert frame_of(id).x < 200.0 && frame_of(id).y < 200.0 }
+        assert Pretend.world().hotkeys == 0
+    }
+}
+
+test "a trial manages one app and leaves the others alone" {
+    provide { Mac.Pretend, std.sys.MemFs, std.sys.Stdio.Null } {
+        furnish()
+        let other = frame_of(3)
+        let wm = Wm.new(Config.defaults(), "/tessera.toml")
+        wm.only = "com.test.term"
+        wm.start()
+        settle(mut wm)
+        assert wm.state.window_count() == 2 && !wm.windows.contains(3) && frame_of(3) == other
+    }
+}

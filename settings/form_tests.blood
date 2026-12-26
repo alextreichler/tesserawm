@@ -1,0 +1,67 @@
+namespace tessera.settings
+
+test "a change touches its own line only" {
+    let f = Form.new("/t.toml", "# mine\nmod = \"alt\"  # why\n\n[borders]\nenabled = true\n")
+    f.pick_mod(2)
+    f.slide(.InnerGap, 12.0)
+    f.flip(.Borders)
+    assert f.text.starts_with("# mine\nmod = \"cmd\"  # why\n")
+    assert f.s.mod == "cmd" && f.s.gaps_inner == 12.0 && !f.s.borders.enabled && f.problems.is_empty()
+    f.slide(.MainRatio, 0.55)
+    assert f.text.contains("main-ratio = 0.55")
+}
+
+test "the default layout goes first and the cycle never becomes empty" {
+    let f = Form.new("/t.toml", "[layout]\ncycle = [\"grid\", \"monocle\"]\n")
+    let names = tessera.core.layout_names()
+    f.pick_layout(names.find_index { n => n == "monocle" } ?? 0)
+    assert f.s.cycle == ["monocle", "grid"]
+    f.toggle_layout(names.find_index { n => n == "grid" } ?? 0)
+    f.toggle_layout(names.find_index { n => n == "monocle" } ?? 0)
+    assert f.s.cycle == ["monocle"]
+}
+
+test "keys are added, changed and removed by line" {
+    let f = Form.new("/t.toml", "[keys]\n# browser\nmod-b = \"exec open -a Safari\"\nmod-x = \"close\"\n")
+    assert f.rows.len() == 2
+    f.rows[1].command.set("promote")
+    update(mut f, .AddKey)
+    f.rows[2].keys.set("mod-shift-1..9")
+    f.rows[2].command.set("move-to-workspace $$1")
+    update(mut f, .ApplyKeys)
+    assert own_keys(f.text) == [("mod-b", "exec open -a Safari"), ("mod-x", "promote"), ("mod-shift-1..9", "move-to-workspace $$1")]
+    assert f.text.contains("# browser") && f.problems.is_empty() && !f.keys_changed
+    update(mut f, .RemoveKey { at: 0 })
+    update(mut f, .ApplyKeys)
+    assert own_keys(f.text).len() == 2
+}
+
+test "half a colour isn't written" {
+    let f = Form.new("/t.toml", "[borders]\nactive-color = \"#112233\"\n")
+    f.set_color("borders.active-color", "#11")
+    assert f.problems.len() == 1 && f.text.contains("#112233") && !f.unsaved
+    f.flip(.OutlineUnfocused)
+    assert f.s.borders.inactive.is_none()
+    f.flip(.OutlineUnfocused)
+    assert f.s.borders.inactive.is_some()
+}
+
+test "saving goes through a link and makes missing folders" {
+    provide { std.sys.MemFs } {
+        let f = Form.new("/new/deep/t.toml", "")
+        f.flip(.DragToSwap)
+        f.save()
+        assert std.sys.Fs.read_text("/new/deep/t.toml")? == f.text && !f.unsaved
+    }
+}
+
+test "every page draws" {
+    let f = Form.new("/t.toml", "[borders]\nenabled = true\n[keys]\nmod-b = \"close\"\n")
+    for tab in 0..4u64 {
+        f.tab = tab
+        let w = ui.Scene.open<Msg>(16, 640.0, 640.0)
+        let sh = ui.FakeShell {}
+        let first = w.step_with(f, mut sh, ui.OutlineText {}, draw)
+        assert !(first is .Idle)
+    }
+}

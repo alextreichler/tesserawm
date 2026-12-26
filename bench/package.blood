@@ -1,0 +1,8 @@
+/// Times the hot path of every refresh. The scenarios are the ones in the Swift version's
+/// `tessera-bench`.
+Package {
+    name: "tessera.bench"
+    src: "."
+    entry: "tessera.bench.main"
+    deps: [Dep { name: "tessera.core" }]
+}
