@@ -1091,7 +1091,7 @@ public final class WindowManager {
             out.append(NSAttributedString(string: tag, attributes: attrs))
         }
         button.attributedTitle = out
-        button.toolTip = configProblem ?? "TesseraWM: workspace \(state.currentTag), layout \(state.currentWorkspace.layouts.currentID)"
+        // No tooltip: when the menu bar hides itself, macOS can leave one stuck on screen.
     }
 
     // MARK: - Geometry
